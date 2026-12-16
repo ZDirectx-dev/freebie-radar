@@ -9,6 +9,7 @@ from pathlib import Path
 from . import __version__
 from .core import (
     Resource,
+    _sanitize_inline,
     assess_all,
     atomic_write_text,
     config_lock,
@@ -58,7 +59,7 @@ class ChineseArgumentParser(argparse.ArgumentParser):
 
     def error(self, message: str) -> None:  # type: ignore[override]
         self.print_usage(sys.stderr)
-        print(f"错误：{_translate_argparse_error(message)}", file=sys.stderr)
+        print(f"错误：{_sanitize_inline(_translate_argparse_error(message))}", file=sys.stderr)
         raise SystemExit(1)
 
 
@@ -162,7 +163,7 @@ def _load_or_empty(path: str) -> list[Resource]:
 def _load_required(path: str) -> list[Resource]:
     if not Path(path).exists():
         raise ValueError(
-            f"找不到配置文件：{path}（先用 add 添加资源，或用 -c 指定路径）"
+            f"找不到配置文件：{_sanitize_inline(path)}（先用 add 添加资源，或用 -c 指定路径）"
         )
     return load_resources(path)
 
@@ -187,11 +188,11 @@ def _do_add(args: argparse.Namespace, config: str) -> int:
     # 锁文件；锁内重读并复检防并发改动，复检失败时锁文件按设计保留
     existing = _load_or_empty(config)
     if any(r.name.casefold() == item.name.casefold() for r in existing):
-        raise ValueError(f"资源已存在：{item.name}")
+        raise ValueError(f"资源已存在：{_sanitize_inline(item.name)}")
     with config_lock(config):
         resources = _load_or_empty(config)
         if any(r.name.casefold() == item.name.casefold() for r in resources):
-            raise ValueError(f"资源已存在：{item.name}")
+            raise ValueError(f"资源已存在：{_sanitize_inline(item.name)}")
         resources.append(item)
         save_resources(config, resources)
     print(f"已加入雷达：{item.name}")
@@ -214,7 +215,7 @@ def _check_touch_target(
                     f"新日期 {used_on.isoformat()} 更早；确需修改请加 --force"
                 )
             return
-    raise ValueError(f"找不到资源：{name}")
+    raise ValueError(f"找不到资源：{_sanitize_inline(name)}")
 
 
 def _do_touch(args: argparse.Namespace, config: str) -> int:
@@ -242,7 +243,7 @@ def _do_touch(args: argparse.Namespace, config: str) -> int:
                 found = item
             updated.append(item)
         if found is None:  # pragma: no cover - 上面复检已保证存在
-            raise ValueError(f"找不到资源：{args.name}")
+            raise ValueError(f"找不到资源：{_sanitize_inline(args.name)}")
         save_resources(config, updated)
     message = f"已记录真实使用：{found.name}（{used_on.isoformat()}）"
     idle_deadline = found.effective_idle_deadline
@@ -300,15 +301,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except FileNotFoundError as exc:
         if exc.filename:
-            print(f"错误：找不到文件：{exc.filename}", file=sys.stderr)
+            print(f"错误：找不到文件：{_sanitize_inline(str(exc.filename))}", file=sys.stderr)
         else:  # 原子写等已带目标路径的中文信息
-            print(f"错误：{exc}", file=sys.stderr)
+            print(f"错误：{_sanitize_inline(str(exc))}", file=sys.stderr)
         return 1
     except OverflowError:
         print("错误：数值或日期超出可处理范围，请检查配置", file=sys.stderr)
         return 1
     except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
-        print(f"错误：{exc}", file=sys.stderr)
+        print(f"错误：{_sanitize_inline(str(exc))}", file=sys.stderr)
         return 1
 
 

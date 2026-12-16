@@ -63,6 +63,23 @@ def is_safe_url(url: str) -> bool:
     return "@" not in parsed.netloc and not parsed.username and not parsed.password
 
 
+def _sanitize_inline(text: str) -> str:
+    """把控制字符转成可见转义，防止单行错误文案被注入伪造行。
+
+    路径、symlink 目标、strerror、资源名等外部文本可能含换行或双向
+    控制符（Unix 文件名允许换行），直接拼进单行错误信息会伪造出假的
+    第二行。与 is_safe_url 对齐，只转义 Cc/Cf/Cs 类字符，另加行/段
+    分隔符 Zl/Zp（U+2028/U+2029，同样能断行）；私有使用区（Co）与
+    未分配码位（Cn）原样保留，其余字符不变。
+    """
+    return "".join(
+        repr(ch)[1:-1]
+        if unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+        else ch
+        for ch in text
+    )
+
+
 @dataclass(frozen=True)
 class Resource:
     name: str
@@ -105,7 +122,7 @@ class Resource:
             raise fail(f"资源必须是 JSON 对象，实际是 {type(data).__name__}")
         unknown = sorted(str(key) for key in data if key not in _KNOWN_FIELDS)
         if unknown:
-            raise fail(f"未知字段：{', '.join(unknown)}")
+            raise fail(f"未知字段：{', '.join(_sanitize_inline(k) for k in unknown)}")
 
         def text_field(key: str, default: str = "") -> str:
             if key not in data:
@@ -232,12 +249,12 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def load_resources(path: str | Path) -> list[Resource]:
     target = Path(path)
     if target.is_dir():
-        raise ValueError(f"配置文件路径是目录，不是文件：{path}")
+        raise ValueError(f"配置文件路径是目录，不是文件：{_sanitize_inline(str(path))}")
     raw = target.read_bytes()
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
-        raise ValueError(f"配置文件不是 UTF-8 文本：{path}") from None
+        raise ValueError(f"配置文件不是 UTF-8 文本：{_sanitize_inline(str(path))}") from None
     try:
         data = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
     except json.JSONDecodeError as exc:
@@ -247,7 +264,9 @@ def load_resources(path: str | Path) -> list[Resource]:
     if isinstance(data, dict):
         unknown = sorted(set(data) - {"resources"})
         if unknown:
-            raise ValueError(f"配置顶层未知字段：{', '.join(unknown)}")
+            raise ValueError(
+                f"配置顶层未知字段：{', '.join(_sanitize_inline(k) for k in unknown)}"
+            )
         items = data.get("resources")
         if items is None:
             raise ValueError("配置对象缺少 resources 列表")
@@ -267,7 +286,7 @@ def load_resources(path: str | Path) -> list[Resource]:
     for item in resources:
         key = item.name.casefold()
         if key in seen:
-            raise ValueError(f"资源名称重复：{item.name}")
+            raise ValueError(f"资源名称重复：{_sanitize_inline(item.name)}")
         seen[key] = item.name
     return resources
 
@@ -281,19 +300,6 @@ def _errno_or_eio(exc: OSError) -> int:
     （如误传字符串 "weird"）同样兜底 EIO，避免打印 [Errno weird]。
     """
     return exc.errno if type(exc.errno) is int else errno.EIO
-
-
-def _sanitize_inline(text: str) -> str:
-    """把换行等控制字符转成可见转义，防止错误文案被注入伪造行。
-
-    symlink 目标、strerror 等外部文本可能含换行或双向控制符，直接拼进
-    单行错误信息会伪造出假的第二行；C 类字符统一显示为反斜杠转义形式
-    这类转义形式，其余字符原样保留。
-    """
-    return "".join(
-        repr(ch)[1:-1] if unicodedata.category(ch).startswith("C") else ch
-        for ch in text
-    )
 
 
 def _error_detail(exc: OSError) -> str:
@@ -324,7 +330,8 @@ def atomic_write_text(path: str | Path, content: str, mode: int = 0o600) -> None
         )
     except OSError as exc:
         raise OSError(
-            _errno_or_eio(exc), f"无法写入文件：{target}（{_error_detail(exc)}）"
+            _errno_or_eio(exc),
+            f"无法写入文件：{_sanitize_inline(str(target))}（{_error_detail(exc)}）",
         ) from None
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -337,7 +344,8 @@ def atomic_write_text(path: str | Path, content: str, mode: int = 0o600) -> None
         with contextlib.suppress(BaseException):
             os.unlink(tmp_name)
         raise OSError(
-            _errno_or_eio(exc), f"无法写入文件：{target}（{_error_detail(exc)}）"
+            _errno_or_eio(exc),
+            f"无法写入文件：{_sanitize_inline(str(target))}（{_error_detail(exc)}）",
         ) from None
     except BaseException:
         with contextlib.suppress(BaseException):
@@ -376,11 +384,13 @@ def config_lock(path: str | Path) -> Iterator[None]:
     target = Path(path)
     # 先校验配置路径再创建锁文件：路径类失败不新建 .lock
     if target.is_dir():
-        raise ValueError(f"配置文件路径是目录，不是文件：{path}")
+        raise ValueError(f"配置文件路径是目录，不是文件：{_sanitize_inline(str(path))}")
     parent = target.parent if str(target.parent) else Path(".")
     if not parent.is_dir():
         raise OSError(
-            errno.ENOENT, f"无法写入文件：{target}（目录不存在：{parent}）"
+            errno.ENOENT,
+            f"无法写入文件：{_sanitize_inline(str(target))}"
+            f"（目录不存在：{_sanitize_inline(str(parent))}）",
         )
     if fcntl is None:
         yield
@@ -436,7 +446,7 @@ def config_lock(path: str | Path) -> Iterator[None]:
                     )
         raise OSError(
             _errno_or_eio(exc),
-            f"无法创建锁文件：{lock_path}（{detail}）",
+            f"无法创建锁文件：{_sanitize_inline(str(lock_path))}（{detail}）",
         ) from None
     with handle:
         try:
@@ -444,7 +454,7 @@ def config_lock(path: str | Path) -> Iterator[None]:
         except OSError as exc:
             raise OSError(
                 _errno_or_eio(exc),
-                f"无法获取文件锁：{lock_path}（{_error_detail(exc)}）",
+                f"无法获取文件锁：{_sanitize_inline(str(lock_path))}（{_error_detail(exc)}）",
             ) from None
         try:
             yield

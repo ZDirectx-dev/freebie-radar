@@ -513,8 +513,27 @@ class ExitCodeAndTodaySemanticsTests(CliTestBase, unittest.TestCase):
             "importlib.metadata.version", side_effect=PackageNotFoundError
         ):
             reloaded = importlib.reload(freebie_radar)
-            self.assertEqual(reloaded.__version__, "0.2.6")
+            self.assertEqual(reloaded.__version__, "0.2.7")
         importlib.reload(freebie_radar)
+
+    def test_newline_in_config_path_error_single_line(self):
+        # CLI 层：目录作配置且路径含换行，stderr 只有一行错误、无伪造行
+        folder = Path(self.tmp.name) / "c\n错误：伪造行.json"
+        folder.mkdir()
+        code, _, err = self.run_cli(["-c", str(folder), "scan"])
+        self.assertEqual(code, 1)
+        self.assertEqual(len(err.strip().splitlines()), 1)
+        self.assertIn("c\\n错误：伪造行.json", err)
+        # 找不到的配置文件路径含换行同样单行
+        missing = str(Path(self.tmp.name) / "x\n错误：伪造行.json")
+        code, _, err = self.run_cli(["-c", missing, "scan"])
+        self.assertEqual(code, 1)
+        self.assertEqual(len(err.strip().splitlines()), 1)
+        # 正常多行输出不受净化影响
+        self.add_cloud()
+        code, out, _ = self.run_cli(["-c", self.config, "scan"])
+        self.assertEqual(code, 0)
+        self.assertGreater(len(out.strip().splitlines()), 1)
 
 if __name__ == "__main__":
     unittest.main()

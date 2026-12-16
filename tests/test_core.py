@@ -883,5 +883,52 @@ class ConfigLockTests(unittest.TestCase):
             self.assertNotIn("\n", message)
             self.assertIn("disk full\\n错误：伪造行", message)
 
+    def test_newline_in_filename_error_paths_single_line(self):
+        # 文件名含换行（Unix 合法）：三处路径错误都保持单行、无伪造行
+        from unittest import mock
+
+        from freebie_radar.core import config_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # config_lock：锁路径含换行
+            config = Path(tmp) / "c\n错误：伪造行.json"
+            with mock.patch(
+                "freebie_radar.core.os.fchmod",
+                side_effect=PermissionError(13, "denied"),
+            ), self.assertRaises(OSError) as ctx, config_lock(config):
+                pass
+            message = str(ctx.exception)
+            self.assertNotIn("\n", message)
+            self.assertIn("c\\n错误：伪造行.json.lock", message)
+            # atomic_write_text：目标路径含换行
+            target = Path(tmp) / "out\n错误：伪造行.html"
+            with mock.patch(
+                "freebie_radar.core.os.replace",
+                side_effect=OSError(28, "disk full"),
+            ), self.assertRaises(OSError) as ctx:
+                atomic_write_text(target, "new")
+            message = str(ctx.exception)
+            self.assertNotIn("\n", message)
+            self.assertIn("out\\n错误：伪造行.html", message)
+            # load_resources / config_lock：目录路径含换行
+            folder = Path(tmp) / "c\n错误：伪造行.json"
+            folder.mkdir()
+            with self.assertRaises(ValueError) as ctx:
+                load_resources(folder)
+            self.assertNotIn("\n", str(ctx.exception))
+            self.assertIn("c\\n错误：伪造行.json", str(ctx.exception))
+            with self.assertRaises(ValueError) as ctx, config_lock(folder):
+                pass
+            self.assertNotIn("\n", str(ctx.exception))
+
+    def test_sanitize_inline_categories_aligned_with_is_safe_url(self):
+        from freebie_radar.core import _sanitize_inline
+
+        # Cc/Cf/Cs 与行分隔符转义；Co 私有区、Cn 未分配与 is_safe_url
+        # 一致原样保留
+        self.assertEqual(_sanitize_inline("a\nb\u202ec\ud800d"), "a\\nb\\u202ec\\ud800d")
+        self.assertEqual(_sanitize_inline("a\u2028b\u2029c"), "a\\u2028b\\u2029c")
+        self.assertEqual(_sanitize_inline("a\ue000b\u0378c"), "a\ue000b\u0378c")
+
 if __name__ == "__main__":
     unittest.main()
