@@ -63,12 +63,13 @@ def is_safe_url(url: str) -> bool:
     return "@" not in parsed.netloc and not parsed.username and not parsed.password
 
 
-def _sanitize_inline(text: str) -> str:
-    """把控制字符转成可见转义，防止单行错误文案被注入伪造行。
+def sanitize_inline(text: str) -> str:
+    """把控制字符转成可见转义，防止外部文本注入伪造行或终端控制序列。
 
-    路径、symlink 目标、strerror、资源名等外部文本可能含换行或双向
-    控制符（Unix 文件名允许换行），直接拼进单行错误信息会伪造出假的
-    第二行。与 is_safe_url 对齐，只转义 Cc/Cf/Cs 类字符，另加行/段
+    路径、symlink 目标、strerror、资源名、备注等外部文本可能含换行、
+    ANSI 转义或双向控制符（Unix 文件名允许换行），直接拼进单行文案会
+    伪造出假的第二行或篡改终端显示。错误文案、成功提示与三种报告统一
+    使用本函数。与 is_safe_url 对齐，只转义 Cc/Cf/Cs 类字符，另加行/段
     分隔符 Zl/Zp（U+2028/U+2029，同样能断行）；私有使用区（Co）与
     未分配码位（Cn）原样保留，其余字符不变。
     """
@@ -78,6 +79,10 @@ def _sanitize_inline(text: str) -> str:
         else ch
         for ch in text
     )
+
+
+# 兼容早期内部调用与既有测试中的私有名称
+_sanitize_inline = sanitize_inline
 
 
 @dataclass(frozen=True)
@@ -122,7 +127,7 @@ class Resource:
             raise fail(f"资源必须是 JSON 对象，实际是 {type(data).__name__}")
         unknown = sorted(str(key) for key in data if key not in _KNOWN_FIELDS)
         if unknown:
-            raise fail(f"未知字段：{', '.join(_sanitize_inline(k) for k in unknown)}")
+            raise fail(f"未知字段：{', '.join(sanitize_inline(k) for k in unknown)}")
 
         def text_field(key: str, default: str = "") -> str:
             if key not in data:
@@ -249,12 +254,12 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def load_resources(path: str | Path) -> list[Resource]:
     target = Path(path)
     if target.is_dir():
-        raise ValueError(f"配置文件路径是目录，不是文件：{_sanitize_inline(str(path))}")
+        raise ValueError(f"配置文件路径是目录，不是文件：{sanitize_inline(str(path))}")
     raw = target.read_bytes()
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
-        raise ValueError(f"配置文件不是 UTF-8 文本：{_sanitize_inline(str(path))}") from None
+        raise ValueError(f"配置文件不是 UTF-8 文本：{sanitize_inline(str(path))}") from None
     try:
         data = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
     except json.JSONDecodeError as exc:
@@ -265,7 +270,7 @@ def load_resources(path: str | Path) -> list[Resource]:
         unknown = sorted(set(data) - {"resources"})
         if unknown:
             raise ValueError(
-                f"配置顶层未知字段：{', '.join(_sanitize_inline(k) for k in unknown)}"
+                f"配置顶层未知字段：{', '.join(sanitize_inline(k) for k in unknown)}"
             )
         items = data.get("resources")
         if items is None:
@@ -286,7 +291,7 @@ def load_resources(path: str | Path) -> list[Resource]:
     for item in resources:
         key = item.name.casefold()
         if key in seen:
-            raise ValueError(f"资源名称重复：{_sanitize_inline(item.name)}")
+            raise ValueError(f"资源名称重复：{sanitize_inline(item.name)}")
         seen[key] = item.name
     return resources
 
@@ -312,7 +317,7 @@ def _error_detail(exc: OSError) -> str:
     if not raw and exc.errno is None:
         raw = str(exc)
     raw = raw.strip()
-    return _sanitize_inline(raw) if raw else "未知原因"
+    return sanitize_inline(raw) if raw else "未知原因"
 
 
 def atomic_write_text(path: str | Path, content: str, mode: int = 0o600) -> None:
@@ -331,7 +336,7 @@ def atomic_write_text(path: str | Path, content: str, mode: int = 0o600) -> None
     except OSError as exc:
         raise OSError(
             _errno_or_eio(exc),
-            f"无法写入文件：{_sanitize_inline(str(target))}（{_error_detail(exc)}）",
+            f"无法写入文件：{sanitize_inline(str(target))}（{_error_detail(exc)}）",
         ) from None
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -345,7 +350,7 @@ def atomic_write_text(path: str | Path, content: str, mode: int = 0o600) -> None
             os.unlink(tmp_name)
         raise OSError(
             _errno_or_eio(exc),
-            f"无法写入文件：{_sanitize_inline(str(target))}（{_error_detail(exc)}）",
+            f"无法写入文件：{sanitize_inline(str(target))}（{_error_detail(exc)}）",
         ) from None
     except BaseException:
         with contextlib.suppress(BaseException):
@@ -384,13 +389,13 @@ def config_lock(path: str | Path) -> Iterator[None]:
     target = Path(path)
     # 先校验配置路径再创建锁文件：路径类失败不新建 .lock
     if target.is_dir():
-        raise ValueError(f"配置文件路径是目录，不是文件：{_sanitize_inline(str(path))}")
+        raise ValueError(f"配置文件路径是目录，不是文件：{sanitize_inline(str(path))}")
     parent = target.parent if str(target.parent) else Path(".")
     if not parent.is_dir():
         raise OSError(
             errno.ENOENT,
-            f"无法写入文件：{_sanitize_inline(str(target))}"
-            f"（目录不存在：{_sanitize_inline(str(parent))}）",
+            f"无法写入文件：{sanitize_inline(str(target))}"
+            f"（目录不存在：{sanitize_inline(str(parent))}）",
         )
     if fcntl is None:
         yield
@@ -435,18 +440,18 @@ def config_lock(path: str | Path) -> Iterator[None]:
                 link_target = os.readlink(lock_path)
             if link_target is not None:
                 detail += (
-                    f"；锁路径是符号链接，指向 {_sanitize_inline(link_target)}"
+                    f"；锁路径是符号链接，指向 {sanitize_inline(link_target)}"
                 )
                 resolved: str | None = None
                 with contextlib.suppress(BaseException):
                     resolved = os.path.realpath(lock_path)
                 if resolved is not None:
                     detail += (
-                        f"（解析为绝对路径 {_sanitize_inline(resolved)}）"
+                        f"（解析为绝对路径 {sanitize_inline(resolved)}）"
                     )
         raise OSError(
             _errno_or_eio(exc),
-            f"无法创建锁文件：{_sanitize_inline(str(lock_path))}（{detail}）",
+            f"无法创建锁文件：{sanitize_inline(str(lock_path))}（{detail}）",
         ) from None
     with handle:
         try:
@@ -454,7 +459,7 @@ def config_lock(path: str | Path) -> Iterator[None]:
         except OSError as exc:
             raise OSError(
                 _errno_or_eio(exc),
-                f"无法获取文件锁：{_sanitize_inline(str(lock_path))}（{_error_detail(exc)}）",
+                f"无法获取文件锁：{sanitize_inline(str(lock_path))}（{_error_detail(exc)}）",
             ) from None
         try:
             yield

@@ -513,7 +513,7 @@ class ExitCodeAndTodaySemanticsTests(CliTestBase, unittest.TestCase):
             "importlib.metadata.version", side_effect=PackageNotFoundError
         ):
             reloaded = importlib.reload(freebie_radar)
-            self.assertEqual(reloaded.__version__, "0.2.7")
+            self.assertEqual(reloaded.__version__, "0.2.8")
         importlib.reload(freebie_radar)
 
     def test_newline_in_config_path_error_single_line(self):
@@ -534,6 +534,41 @@ class ExitCodeAndTodaySemanticsTests(CliTestBase, unittest.TestCase):
         code, out, _ = self.run_cli(["-c", self.config, "scan"])
         self.assertEqual(code, 0)
         self.assertGreater(len(out.strip().splitlines()), 1)
+
+    def test_success_output_and_reports_sanitized(self):
+        ctrl = "A\x1b[31mR\nED\u202e"
+        code, out, _ = self.run_cli(
+            ["-c", self.config, "add", ctrl, "--quota", "1\rTB", "--notes", "n\n伪造行"]
+        )
+        self.assertEqual(code, 0)
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn("\r", out)
+        self.assertIn("A\\x1b[31mR\\nED\\u202e", out)
+        code, out, _ = self.run_cli(["-c", self.config, "list", "--today", "2026-12-16"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn("\r", out)
+        target = str(Path(self.tmp.name) / "r.html")
+        code, out, _ = self.run_cli(
+            ["-c", self.config, "report", "--format", "html", "-o", target]
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("报告已写入", out)
+        self.assertNotIn("\x1b", Path(target).read_text(encoding="utf-8"))
+        code, out, _ = self.run_cli(["-c", self.config, "touch", ctrl])
+        self.assertEqual(code, 0)
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn("\r", out)
+
+    def test_report_output_path_sanitized_in_success_message(self):
+        self.add_cloud()
+        weird = str(Path(self.tmp.name) / "r\n伪造\x1b.html")
+        code, out, _ = self.run_cli(
+            ["-c", self.config, "report", "--format", "markdown", "-o", weird]
+        )
+        self.assertEqual(code, 0)
+        self.assertNotIn("\x1b", out)
+        self.assertEqual(len(out.strip().splitlines()), 1)
 
 if __name__ == "__main__":
     unittest.main()

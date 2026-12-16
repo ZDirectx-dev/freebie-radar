@@ -161,5 +161,65 @@ class NotesAndUrlHardeningReportTests(unittest.TestCase):
                 self.assertNotIn(url, markdown_report([item], TODAY))
                 self.assertNotIn("<a href", html_report([item], TODAY))
 
+class ControlCharacterHardeningTests(unittest.TestCase):
+    """成功展示路径同样不允许控制符注入伪造行/终端序列。"""
+
+    CTRL_NAME = "A\x1b[31mR\nED\u202e"
+
+    def _item(self):
+        return assess(
+            Resource(
+                name=self.CTRL_NAME,
+                category="c\x1b[32m",
+                quota="1\rTB",
+                notes="n\n|ote",
+                url="https://example.com/x",
+            ),
+            TODAY,
+        )
+
+    def test_all_reports_have_no_raw_control_chars(self):
+        item = self._item()
+        outputs = (
+            terminal_report([item]),
+            markdown_report([item], TODAY),
+            html_report([item], TODAY),
+        )
+        for out in outputs:
+            with self.subTest(out=out[:40]):
+                self.assertNotIn("\x1b", out)
+                self.assertNotIn("\r", out)
+                self.assertNotIn("\u202e", out)
+                self.assertIn("x1b", out)  # 控制符转为可见转义
+        # Markdown 还要再转义反斜杠与方括号，故是 A\\x1b\[31mR
+        self.assertIn("A\\\\x1b\\[31mR", outputs[1])
+        # 字段里的换行不得伪造出表格行或 <article> 之外的结构
+        md = outputs[1]
+        self.assertEqual(len([line for line in md.splitlines() if line.startswith("|")]), 3)
+        self.assertIn("<a href=", outputs[2])
+
+    def test_newline_in_reasons_and_notes_neutralized(self):
+        from freebie_radar.core import Assessment
+
+        item = Assessment(
+            resource=Resource(name="R", notes="n\n伪造行"),
+            score=10,
+            level="ok",
+            reasons=("已到期 1 天\n伪造行",),
+            next_deadline=None,
+            days_left=None,
+        )
+        terminal = terminal_report([item])
+        # reasons 与 notes 各占一行：字段里的换行没有伪造出额外行
+        self.assertEqual(len(terminal.splitlines()), 5)
+        for out in (
+            terminal,
+            markdown_report([item], TODAY),
+            html_report([item], TODAY),
+        ):
+            self.assertIn("\\n伪造行", out)
+            self.assertNotIn("\u202e", out)
+
+
 if __name__ == "__main__":
     unittest.main()

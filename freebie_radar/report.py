@@ -3,7 +3,7 @@ from __future__ import annotations
 import html
 from datetime import date
 
-from .core import Assessment, is_safe_url
+from .core import Assessment, is_safe_url, sanitize_inline
 
 LEVEL_LABEL = {
     "critical": "🔴 紧急",
@@ -47,27 +47,31 @@ def terminal_report(items: list[Assessment]) -> str:
     lines = ["📡 Freebie Radar · 白嫖雷达", ""]
     for item in items:
         resource = item.resource
-        quota = f" · {resource.quota}" if resource.quota else ""
+        quota = (
+            f" · {sanitize_inline(resource.quota)}" if resource.quota else ""
+        )
         lines.append(
-            f"{_level_label(item.level)}  {resource.name} [{resource.category}]"
+            f"{_level_label(item.level)}  {sanitize_inline(resource.name)}"
+            f" [{sanitize_inline(resource.category)}]"
             f"{quota}  风险 {_score_text(item)}"
         )
-        lines.append(f"   {'；'.join(item.reasons)}")
+        lines.append(f"   {sanitize_inline('；'.join(item.reasons))}")
         deadline = deadline_text(item)
         if deadline:
-            lines.append(f"   最近期限：{deadline}")
+            lines.append(f"   最近期限：{sanitize_inline(deadline)}")
         if resource.notes:
-            lines.append(f"   备注：{resource.notes}")
+            lines.append(f"   备注：{sanitize_inline(resource.notes)}")
         if resource.url:
             if is_safe_url(resource.url):
-                lines.append(f"   {resource.url}")
+                lines.append(f"   {sanitize_inline(resource.url)}")
             else:
                 lines.append("   （链接协议不安全，已隐藏）")
     return "\n".join(lines)
 
 
 def _md_escape(text: str) -> str:
-    """转义 Markdown 表格单元格，防止竖线/链接/HTML 注入破坏表格。"""
+    """转义 Markdown 表格单元格，防止竖线/链接/HTML/控制符注入破坏表格。"""
+    text = sanitize_inline(text)
     text = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
     text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     for ch in ("\\", "|", "[", "]", "`", "*", "_", "~"):
@@ -77,6 +81,7 @@ def _md_escape(text: str) -> str:
 
 def _md_url(url: str) -> str:
     """链接目标用尖括号形式，并编码会破坏语法的字符。"""
+    url = sanitize_inline(url)
     encoded = (
         url.replace("\\", "%5C")
         .replace("<", "%3C")
@@ -115,29 +120,34 @@ def markdown_report(items: list[Assessment], today: date | None = None) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _he(text: str, quote: bool = False) -> str:
+    """HTML 转义前先净化控制字符，避免 ANSI/断行注入报告。"""
+    return html.escape(sanitize_inline(text), quote=quote)
+
+
 def html_report(items: list[Assessment], today: date | None = None) -> str:
     today = today or date.today()
     cards = []
     for item in items:
         r = item.resource
-        title = html.escape(r.name)
+        title = _he(r.name)
         if r.url and is_safe_url(r.url):
-            title = f'<a href="{html.escape(r.url, quote=True)}">{title}</a>'
+            title = f'<a href="{_he(r.url, quote=True)}">{title}</a>'
         deadline = deadline_text(item)
         deadline_html = (
-            f'<p class="deadline">最近期限：{html.escape(deadline)}</p>'
+            f'<p class="deadline">最近期限：{_he(deadline)}</p>'
             if deadline
             else ""
         )
         notes_html = (
-            f'<p class="notes">备注：{html.escape(r.notes)}</p>' if r.notes else ""
+            f'<p class="notes">备注：{_he(r.notes)}</p>' if r.notes else ""
         )
         cards.append(
-            f"""<article class="card {html.escape(item.level, quote=True)}">
-  <div class="top"><h2>{title}</h2><span>{html.escape(_level_label(item.level))}</span></div>
-  <p class="meta">{html.escape(r.category)} · {html.escape(r.quota or '额度未填写')}</p>
+            f"""<article class="card {_he(item.level, quote=True)}">
+  <div class="top"><h2>{title}</h2><span>{_he(_level_label(item.level))}</span></div>
+  <p class="meta">{_he(r.category)} · {_he(r.quota or '额度未填写')}</p>
   <div class="bar"><i style="width:{item.score}%"></i></div>
-  <p>{html.escape('；'.join(item.reasons))}</p>
+  <p>{_he('；'.join(item.reasons))}</p>
   {deadline_html}
   {notes_html}
   <p class="score">风险 {_score_text(item)}</p>

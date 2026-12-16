@@ -126,7 +126,7 @@ python3 -m freebie_radar report -o report.md
 python3 -m freebie_radar report --format html -o dashboard.html
 ```
 
-报告文件同样原子写、权限 0600。原子写若在清理临时文件时被中断（Ctrl+C、断电），原文件完好，但同目录可能残留 `.<文件名>.xxxx.tmp` 临时文件，可手动删除，不要提交到版本库。终端、Markdown、HTML 三种报告都会展示备注（`notes`，转义后显示）。Markdown 表格内容会转义，HTML 只允许 http/https 链接，资源名里就算混进 `|` 或 `javascript:` 也不会注入报告；URL 内嵌凭据（`user:pass@host`）、非法端口、双向控制符等也会被拒绝。
+报告文件同样原子写、权限 0600。原子写若在清理临时文件时被中断（Ctrl+C、断电），原文件完好，但同目录可能残留 `.<文件名>.xxxx.tmp` 临时文件，可手动删除，不要提交到版本库。终端、Markdown、HTML 三种报告都会展示备注（`notes`，转义后显示）。Markdown 表格内容会转义，HTML 只允许 http/https 链接，资源名里就算混进 `|` 或 `javascript:` 也不会注入报告；URL 内嵌凭据（`user:pass@host`）、非法端口、双向控制符等也会被拒绝。错误文案、成功提示、清单输出与三种报告统一把控制字符（Cc/Cf/Cs 及行/段分隔符）转成可见转义，因此文件名或资源名里含换行、ANSI 转义序列也不会伪造出假的提示行或篡改终端显示；转义后的路径是显示形式，不能直接复制用于定位文件。
 
 ## 风险等级
 
@@ -190,7 +190,7 @@ python3 -m freebie_radar report --format html -o dashboard.html
 ```bash
 python3 -m pip install -e ".[dev]"
 
-# 测试（127 个用例，覆盖 CLI 五个命令、校验、阈值边界、转义、原子写与文件锁）
+# 测试（132 个用例，覆盖 CLI 五个命令、校验、阈值边界、转义、原子写与文件锁）
 python3 -m unittest discover -s tests -v
 
 # 覆盖率（门槛 95%，含分支覆盖）

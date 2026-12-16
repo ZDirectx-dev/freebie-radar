@@ -930,5 +930,16 @@ class ConfigLockTests(unittest.TestCase):
         self.assertEqual(_sanitize_inline("a\u2028b\u2029c"), "a\\u2028b\\u2029c")
         self.assertEqual(_sanitize_inline("a\ue000b\u0378c"), "a\ue000b\u0378c")
 
+    def test_sanitize_inline_public_api_and_idempotence(self):
+        from freebie_radar.core import _sanitize_inline, sanitize_inline
+
+        # 公开 API 与兼容别名指向同一实现，避免跨模块私有 import
+        self.assertIs(_sanitize_inline, sanitize_inline)
+        raw = "a\nb\u2028c\u2029d\u202ee\ud800f\x1bg\ue000h"
+        once = sanitize_inline(raw)
+        self.assertEqual(sanitize_inline(once), once)
+        self.assertNotIn("\x1b", once)
+        self.assertIn("\ue000", once)
+
 if __name__ == "__main__":
     unittest.main()
