@@ -273,19 +273,48 @@ def load_resources(path: str | Path) -> list[Resource]:
 
 
 def _errno_or_eio(exc: OSError) -> int:
-    """包装 OSError 时保留原 errno，仅在缺失时兜底 EIO。
+    """包装 OSError 时保留原 errno，仅在缺失/非法时兜底 EIO。
 
     fdopen 对 FIFO 等抛的 OSError 可能没有 errno（None），直接沿用会
     打印出 [Errno None]，故兜底 EIO；errno=0 表示「无错误码」，
-    是调用方给出的明确值，原样保留、不改写成 EIO。
+    是调用方给出的明确值，原样保留、不改写成 EIO。errno 不是 int
+    （如误传字符串 "weird"）同样兜底 EIO，避免打印 [Errno weird]。
     """
-    return exc.errno if exc.errno is not None else errno.EIO
+    return exc.errno if type(exc.errno) is int else errno.EIO
+
+
+def _sanitize_inline(text: str) -> str:
+    """把换行等控制字符转成可见转义，防止错误文案被注入伪造行。
+
+    symlink 目标、strerror 等外部文本可能含换行或双向控制符，直接拼进
+    单行错误信息会伪造出假的第二行；C 类字符统一显示为反斜杠转义形式
+    这类转义形式，其余字符原样保留。
+    """
+    return "".join(
+        repr(ch)[1:-1] if unicodedata.category(ch).startswith("C") else ch
+        for ch in text
+    )
+
+
+def _error_detail(exc: OSError) -> str:
+    """取 OSError 的可读细节，净化控制字符，空细节给占位文案。
+
+    OSError() 无 errno 也无 strerror 时细节为空串，直接拼会得到
+    「（ ）」空括号，故占位为「未知原因」。
+    """
+    raw = exc.strerror or ""
+    if not raw and exc.errno is None:
+        raw = str(exc)
+    raw = raw.strip()
+    return _sanitize_inline(raw) if raw else "未知原因"
 
 
 def atomic_write_text(path: str | Path, content: str, mode: int = 0o600) -> None:
     """同目录临时文件 + fsync + os.replace 原子写，失败不截断原文件。
 
-    OSError 的信息只提目标路径，不暴露内部临时文件名。
+    OSError 的信息只提目标路径，不暴露内部临时文件名。清理临时文件
+    时若被中断（Ctrl+C/断电），原文件完好，但同目录可能残留
+    ``.<文件名>.xxxx.tmp``，可手动删除。
     """
     target = Path(path)
     parent = target.parent if str(target.parent) else Path(".")
@@ -295,7 +324,7 @@ def atomic_write_text(path: str | Path, content: str, mode: int = 0o600) -> None
         )
     except OSError as exc:
         raise OSError(
-            _errno_or_eio(exc), f"无法写入文件：{target}（{exc.strerror or exc}）"
+            _errno_or_eio(exc), f"无法写入文件：{target}（{_error_detail(exc)}）"
         ) from None
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -308,7 +337,7 @@ def atomic_write_text(path: str | Path, content: str, mode: int = 0o600) -> None
         with contextlib.suppress(BaseException):
             os.unlink(tmp_name)
         raise OSError(
-            _errno_or_eio(exc), f"无法写入文件：{target}（{exc.strerror or exc}）"
+            _errno_or_eio(exc), f"无法写入文件：{target}（{_error_detail(exc)}）"
         ) from None
     except BaseException:
         with contextlib.suppress(BaseException):
@@ -383,17 +412,28 @@ def config_lock(path: str | Path) -> Iterator[None]:
                 os.unlink(lock_path)
         if not isinstance(exc, OSError):
             raise
-        detail = exc.strerror or str(exc)
+        detail = _error_detail(exc)
         if lock_path.is_symlink():  # 悬空 symlink 等场景指出真实目标
             # 相对目标相对于锁文件所在目录（不是 CWD），故同时给出
-            # realpath 解析出的绝对路径，避免排查时找错基准；
-            # readlink/realpath 失败（含非 OSError）只放弃提示，
-            # 不掩盖原异常
+            # realpath 解析出的绝对路径，避免排查时找错基准。
+            # readlink 与 realpath 各自独立 suppress：realpath 失败
+            # 只放弃绝对路径，原始目标提示仍保留；任一失败（含非
+            # OSError）都不掩盖原异常。目标文本净化控制字符，
+            # 防止换行注入伪造错误行。
+            link_target: str | None = None
             with contextlib.suppress(BaseException):
+                link_target = os.readlink(lock_path)
+            if link_target is not None:
                 detail += (
-                    f"；锁路径是符号链接，指向 {os.readlink(lock_path)}"
-                    f"（解析为绝对路径 {os.path.realpath(lock_path)}）"
+                    f"；锁路径是符号链接，指向 {_sanitize_inline(link_target)}"
                 )
+                resolved: str | None = None
+                with contextlib.suppress(BaseException):
+                    resolved = os.path.realpath(lock_path)
+                if resolved is not None:
+                    detail += (
+                        f"（解析为绝对路径 {_sanitize_inline(resolved)}）"
+                    )
         raise OSError(
             _errno_or_eio(exc),
             f"无法创建锁文件：{lock_path}（{detail}）",
@@ -404,7 +444,7 @@ def config_lock(path: str | Path) -> Iterator[None]:
         except OSError as exc:
             raise OSError(
                 _errno_or_eio(exc),
-                f"无法获取文件锁：{lock_path}（{exc.strerror or exc}）",
+                f"无法获取文件锁：{lock_path}（{_error_detail(exc)}）",
             ) from None
         try:
             yield

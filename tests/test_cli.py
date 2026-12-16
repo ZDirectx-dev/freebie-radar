@@ -513,7 +513,7 @@ class ExitCodeAndTodaySemanticsTests(CliTestBase, unittest.TestCase):
             "importlib.metadata.version", side_effect=PackageNotFoundError
         ):
             reloaded = importlib.reload(freebie_radar)
-            self.assertEqual(reloaded.__version__, "0.2.5")
+            self.assertEqual(reloaded.__version__, "0.2.6")
         importlib.reload(freebie_radar)
 
 if __name__ == "__main__":

@@ -790,5 +790,98 @@ class ConfigLockTests(unittest.TestCase):
             self.assertEqual(ctx.exception.errno, errno.EIO)
             self.assertNotIn("[Errno None]", str(ctx.exception))
 
+    def test_lock_realpath_failure_keeps_original_target_hint(self):
+        from unittest import mock
+
+        from freebie_radar.core import config_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            lock = Path(tmp) / "freebies.json.lock"
+            try:
+                lock.symlink_to("relative-target.lock")
+            except (OSError, NotImplementedError):
+                self.skipTest("平台不支持 symlink")
+            with mock.patch(
+                "freebie_radar.core.os.path.realpath",
+                side_effect=RuntimeError("realpath boom"),
+            ), self.assertRaises(OSError) as ctx, config_lock(config):
+                pass
+            message = str(ctx.exception)
+            # realpath 失败只放弃绝对路径，原始目标提示仍保留
+            self.assertIn("指向 relative-target.lock", message)
+            self.assertNotIn("解析为绝对路径", message)
+            self.assertTrue(lock.is_symlink())
+
+    def test_lock_symlink_target_newline_sanitized(self):
+        from freebie_radar.core import config_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            lock = Path(tmp) / "freebies.json.lock"
+            try:
+                lock.symlink_to("gone\n错误：伪造行.lock")
+            except (OSError, NotImplementedError):
+                self.skipTest("平台不支持 symlink")
+            with self.assertRaises(OSError) as ctx, config_lock(config):
+                pass
+            message = str(ctx.exception)
+            # 目标里的换行被转义，错误文案保持单行、无注入
+            self.assertNotIn("\n", message)
+            self.assertIn("gone\\n错误：伪造行.lock", message)
+
+    def test_lock_empty_detail_placeholder_and_string_errno(self):
+        import errno
+        from unittest import mock
+
+        from freebie_radar.core import config_lock
+
+        # OSError() 无 errno 无 strerror：占位「未知原因」，无空括号
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            with mock.patch(
+                "freebie_radar.core.os.fchmod", side_effect=OSError()
+            ), self.assertRaises(OSError) as ctx, config_lock(config):
+                pass
+            self.assertEqual(ctx.exception.errno, errno.EIO)
+            self.assertIn("（未知原因）", str(ctx.exception))
+            self.assertNotIn("（ ）", str(ctx.exception))
+        # errno=0 且 strerror 为空：errno 保留，细节同样占位
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            with mock.patch(
+                "freebie_radar.core.os.fchmod", side_effect=OSError(0, "")
+            ), self.assertRaises(OSError) as ctx, config_lock(config):
+                pass
+            self.assertEqual(ctx.exception.errno, 0)
+            self.assertIn("（未知原因）", str(ctx.exception))
+        # 字符串 errno 兜底 EIO，不打印 [Errno weird]
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            with mock.patch(
+                "freebie_radar.core.os.fchmod",
+                side_effect=OSError("weird", "msg"),
+            ), self.assertRaises(OSError) as ctx, config_lock(config):
+                pass
+            self.assertEqual(ctx.exception.errno, errno.EIO)
+            self.assertNotIn("[Errno weird]", str(ctx.exception))
+            self.assertIn("（msg）", str(ctx.exception))
+
+    def test_error_detail_newline_in_strerror_sanitized(self):
+        from unittest import mock
+
+        from freebie_radar.core import atomic_write_text
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "out.html"
+            with mock.patch(
+                "freebie_radar.core.os.replace",
+                side_effect=OSError(28, "disk full\n错误：伪造行"),
+            ), self.assertRaises(OSError) as ctx:
+                atomic_write_text(target, "new")
+            message = str(ctx.exception)
+            self.assertNotIn("\n", message)
+            self.assertIn("disk full\\n错误：伪造行", message)
+
 if __name__ == "__main__":
     unittest.main()
