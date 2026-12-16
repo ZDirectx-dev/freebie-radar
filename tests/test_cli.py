@@ -439,6 +439,8 @@ class ExitCodeAndTodaySemanticsTests(CliTestBase, unittest.TestCase):
             code, _, err = self.run_cli(["-c", self.config, "add", "X"])
         self.assertEqual(code, 1)
         self.assertIn("已存在", err)
+        # 锁内复检才失败：锁文件已创建并按设计保留（删锁会引入竞态）
+        self.assertTrue(Path(self.config + ".lock").exists())
 
     def test_touch_second_resource_without_idle_deadline(self):
         Path(self.config).write_text(
@@ -497,7 +499,7 @@ class ExitCodeAndTodaySemanticsTests(CliTestBase, unittest.TestCase):
             "importlib.metadata.version", side_effect=PackageNotFoundError
         ):
             reloaded = importlib.reload(freebie_radar)
-            self.assertEqual(reloaded.__version__, "0.2.3")
+            self.assertEqual(reloaded.__version__, "0.2.4")
         importlib.reload(freebie_radar)
 
 if __name__ == "__main__":

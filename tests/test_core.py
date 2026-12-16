@@ -556,5 +556,130 @@ class ConfigLockTests(unittest.TestCase):
             self.assertIn(str(lock), str(ctx.exception))
             self.assertEqual(ctx.exception.errno, errno.EISDIR)
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "需要 mkfifo")
+    def test_lock_path_is_fifo_errno_fallback_no_errno_none(self):
+        import errno
+
+        from freebie_radar.core import config_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            lock = Path(tmp) / "freebies.json.lock"
+            os.mkfifo(lock)
+            with self.assertRaises(OSError) as ctx, config_lock(config):
+                pass
+            # fdopen 对 FIFO 抛的 OSError 无 errno，须兜底而非 [Errno None]
+            self.assertEqual(ctx.exception.errno, errno.EIO)
+            self.assertNotIn("[Errno None]", str(ctx.exception))
+            self.assertIn("无法创建锁文件", str(ctx.exception))
+            self.assertTrue(lock.exists())  # 他人已有的 FIFO 不能删
+
+    def test_lock_non_oserror_closes_fd_and_removes_new_lock(self):
+        from unittest import mock
+
+        from freebie_radar.core import config_lock
+
+        for exc_type in (KeyboardInterrupt, RuntimeError, TypeError):
+            with self.subTest(exc_type=exc_type.__name__), \
+                    tempfile.TemporaryDirectory() as tmp:
+                config = Path(tmp) / "freebies.json"
+                lock = Path(tmp) / "freebies.json.lock"
+                closed = []
+                real_close = os.close
+
+                def tracking_close(fd, _closed=closed, _real=real_close):
+                    _closed.append(fd)
+                    _real(fd)
+
+                with mock.patch(
+                    "freebie_radar.core.os.fchmod", side_effect=exc_type("boom")
+                ), mock.patch(
+                    "freebie_radar.core.os.close", side_effect=tracking_close
+                ), self.assertRaises(exc_type), config_lock(config):
+                    pass
+                self.assertEqual(len(closed), 1)  # 非 OSError 也不泄漏 fd
+                self.assertFalse(lock.exists())  # 本次新建的锁已清理
+        # 已有锁遇非 OSError：fd 关闭、锁文件原样保留
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            lock = Path(tmp) / "freebies.json.lock"
+            lock.write_text("keep", encoding="utf-8")
+            with mock.patch(
+                "freebie_radar.core.os.fchmod", side_effect=RuntimeError("boom")
+            ), self.assertRaises(RuntimeError), config_lock(config):
+                pass
+            self.assertEqual(lock.read_text(encoding="utf-8"), "keep")
+
+    def test_lock_unlink_failure_does_not_mask_original_error(self):
+        from unittest import mock
+
+        from freebie_radar.core import config_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            lock = Path(tmp) / "freebies.json.lock"
+            with mock.patch(
+                "freebie_radar.core.os.fchmod",
+                side_effect=PermissionError(13, "denied"),
+            ), mock.patch(
+                "freebie_radar.core.os.unlink",
+                side_effect=OSError(13, "cannot unlink"),
+            ), self.assertRaises(OSError) as ctx, config_lock(config):
+                pass
+            # 清理失败不能掩盖原异常，锁残留是已知代价
+            self.assertIn("无法创建锁文件", str(ctx.exception))
+            self.assertIn("denied", str(ctx.exception))
+            self.assertTrue(lock.exists())
+
+    def test_lock_flock_failure_chinese_error(self):
+        from unittest import mock
+
+        from freebie_radar.core import config_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            lock = Path(tmp) / "freebies.json.lock"
+            with mock.patch(
+                "freebie_radar.core.fcntl.flock",
+                side_effect=OSError(11, "locked"),
+            ), self.assertRaises(OSError) as ctx, config_lock(config):
+                pass
+            self.assertIn("无法获取文件锁", str(ctx.exception))
+            self.assertIn(str(lock), str(ctx.exception))
+            self.assertEqual(ctx.exception.errno, 11)
+
+    def test_lock_unlock_failure_ignored(self):
+        from unittest import mock
+
+        from freebie_radar.core import config_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            with mock.patch(
+                "freebie_radar.core.fcntl.flock",
+                side_effect=[None, OSError(11, "unlock failed")],
+            ), config_lock(config):
+                pass  # 解锁失败不抛错，关闭 handle 也会释放锁
+
+    def test_lock_dangling_symlink_error_names_target(self):
+        import errno
+
+        from freebie_radar.core import config_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            lock = Path(tmp) / "freebies.json.lock"
+            missing = Path(tmp) / "gone" / "real.lock"
+            try:
+                lock.symlink_to(missing)
+            except (OSError, NotImplementedError):
+                self.skipTest("平台不支持 symlink")
+            with self.assertRaises(OSError) as ctx, config_lock(config):
+                pass
+            self.assertEqual(ctx.exception.errno, errno.ENOENT)
+            self.assertIn(str(lock), str(ctx.exception))
+            self.assertIn(str(missing), str(ctx.exception))  # 指出真实目标
+            self.assertTrue(lock.is_symlink())  # 他人已有的 symlink 不能删
+
 if __name__ == "__main__":
     unittest.main()

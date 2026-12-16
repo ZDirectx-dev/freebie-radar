@@ -327,13 +327,15 @@ def config_lock(path: str | Path) -> Iterator[None]:
 
     Unix 上用 fcntl.flock 锁住同目录的 ``<配置文件名>.lock``；
     无 fcntl 的平台（如 Windows）降级为无锁，原子写仍保证文件不损坏，
-    但并发写可能丢更新。锁文件会保留在磁盘上（删除会引入竞态）。
+    但并发写可能丢更新。锁文件会保留在磁盘上（删除会引入竞态）：
+    只有加锁前的校验失败才保证不新建锁文件；加锁后才发现的失败
+    （如锁内复检发现并发加入的同名资源）会按设计保留已创建的锁文件。
 
     注意：本锁**不可重入**。flock 按打开的文件描述绑定，同一进程
     （含同一线程）嵌套获取同一配置的锁会阻塞死锁；调用方不要嵌套。
     """
     target = Path(path)
-    # 先校验配置路径再创建锁文件，失败操作不留 .lock 残留
+    # 先校验配置路径再创建锁文件：路径类失败不新建 .lock
     if target.is_dir():
         raise ValueError(f"配置文件路径是目录，不是文件：{path}")
     parent = target.parent if str(target.parent) else Path(".")
@@ -349,6 +351,7 @@ def config_lock(path: str | Path) -> Iterator[None]:
     # 新建的锁文件，绝不删除已有锁（删锁会让等待者锁在孤儿 inode 上）
     created = False
     fd: int | None = None
+    handle = None
     try:
         try:
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
@@ -358,22 +361,41 @@ def config_lock(path: str | Path) -> Iterator[None]:
         os.fchmod(fd, 0o600)  # 已存在的旧锁文件也统一权限
         handle = os.fdopen(fd, "a+", encoding="utf-8")
         fd = None  # 所有权已移交 handle
-    except OSError as exc:
-        if fd is not None:  # fchmod/fdopen 失败时别泄漏 fd
+    except BaseException as exc:
+        # OSError 与 KeyboardInterrupt 等非 OSError 都要关 fd、清理
+        # 本次新建的锁；清理失败只吞掉，不掩盖原异常
+        if fd is not None:
             with contextlib.suppress(OSError):
                 os.close(fd)
         if created:
             with contextlib.suppress(OSError):
                 os.unlink(lock_path)
+        if not isinstance(exc, OSError):
+            raise
+        detail = exc.strerror or str(exc)
+        if lock_path.is_symlink():  # 悬空 symlink 等场景指出真实目标
+            with contextlib.suppress(OSError):
+                detail += f"；锁路径是符号链接，指向 {os.readlink(lock_path)}"
+        # fdopen 对 FIFO 等抛的 OSError 可能没有 errno，兜底 EIO，
+        # 避免打印出 [Errno None]
         raise OSError(
-            exc.errno, f"无法创建锁文件：{lock_path}（{exc.strerror or exc}）"
+            exc.errno or errno.EIO,
+            f"无法创建锁文件：{lock_path}（{detail}）",
         ) from None
     with handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        except OSError as exc:
+            raise OSError(
+                exc.errno or errno.EIO,
+                f"无法获取文件锁：{lock_path}（{exc.strerror or exc}）",
+            ) from None
         try:
             yield
         finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            # 解锁失败不掩盖临界区内的异常；handle 关闭时也会释放锁
+            with contextlib.suppress(OSError):
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def assess(resource: Resource, today: date | None = None) -> Assessment:

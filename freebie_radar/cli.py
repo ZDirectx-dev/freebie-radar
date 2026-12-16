@@ -183,8 +183,8 @@ def _do_add(args: argparse.Namespace, config: str) -> int:
             "notes": args.notes,
         }
     )
-    # 配置内容也在锁外先校验（含重名预检）：配置损坏等失败操作
-    # 不创建锁文件；锁内重读并复检，防止预检与加锁之间被并发改动
+    # 配置内容也在锁外先校验（含重名预检）：加锁前校验失败不创建
+    # 锁文件；锁内重读并复检防并发改动，复检失败时锁文件按设计保留
     existing = _load_or_empty(config)
     if any(r.name.casefold() == item.name.casefold() for r in existing):
         raise ValueError(f"资源已存在：{item.name}")
@@ -224,8 +224,8 @@ def _do_touch(args: argparse.Namespace, config: str) -> int:
         raise ValueError(
             f"补录日期不能晚于今天：{used_on.isoformat()} > {today.isoformat()}"
         )
-    # 配置内容与目标也在锁外先校验：配置损坏、资源不存在等失败操作
-    # 不创建锁文件；锁内重读并复检，防止预检与加锁之间被并发改动
+    # 配置内容与目标也在锁外先校验：加锁前校验失败不创建锁文件；
+    # 锁内重读并复检防并发改动，复检失败时锁文件按设计保留
     _check_touch_target(
         _load_required(config), args.name, used_on, args.force
     )
