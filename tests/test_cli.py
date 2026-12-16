@@ -360,6 +360,60 @@ class ExitCodeAndTodaySemanticsTests(CliTestBase, unittest.TestCase):
         self.assertEqual(codes, [0] * 8)
         self.assertEqual(len(load_resources(self.config)), 8)
 
+    def test_write_command_help_hides_today_read_help_shows_it(self):
+        for command in ("add", "touch"):
+            with self.subTest(command=command):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), self.assertRaises(
+                    SystemExit
+                ) as ctx:
+                    main([command, "--help"])
+                self.assertEqual(ctx.exception.code, 0)
+                self.assertNotIn("--today", out.getvalue())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            main(["scan", "--help"])
+        self.assertIn("--today", out.getvalue())
+
+    def test_add_config_is_directory_leaves_no_lock(self):
+        adir = Path(self.tmp.name) / "adir"
+        adir.mkdir()
+        code, _, err = self.run_cli(["-c", str(adir), "add", "X"])
+        self.assertEqual(code, 1)
+        self.assertIn("目录", err)
+        self.assertFalse((Path(self.tmp.name) / "adir.lock").exists())
+
+    def test_add_invalid_resource_leaves_no_lock(self):
+        code, _, err = self.run_cli(
+            ["-c", self.config, "add", "X", "--used-percent", "150"]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("150", err)
+        self.assertFalse(Path(self.config + ".lock").exists())
+
+    def test_lock_file_mode_0600_after_add(self):
+        self.add_cloud()
+        lock = Path(self.config + ".lock")
+        self.assertTrue(lock.exists())
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+
+    def test_argparse_translation_fallback_keeps_original(self):
+        self.assertEqual(
+            cli._translate_argparse_error("something entirely different"),
+            "something entirely different",
+        )
+
+    def test_overflow_error_fallback_chinese_no_traceback(self):
+        self.add_cloud()
+        with mock.patch.object(
+            cli, "assess_all", side_effect=OverflowError("boom")
+        ):
+            code, _, err = self.run_cli(["-c", self.config, "scan"])
+        self.assertEqual(code, 1)
+        self.assertIn("超出可处理范围", err)
+        self.assertNotIn("Traceback", err)
+
     def test_version_fallback_when_not_installed(self):
         import importlib
         from importlib.metadata import PackageNotFoundError
@@ -370,7 +424,7 @@ class ExitCodeAndTodaySemanticsTests(CliTestBase, unittest.TestCase):
             "importlib.metadata.version", side_effect=PackageNotFoundError
         ):
             reloaded = importlib.reload(freebie_radar)
-            self.assertEqual(reloaded.__version__, "0.2.1")
+            self.assertEqual(reloaded.__version__, "0.2.2")
         importlib.reload(freebie_radar)
 
 if __name__ == "__main__":

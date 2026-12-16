@@ -95,7 +95,7 @@ python3 -m freebie_radar add "My Cloud" \
 
 `add` 的全部参数：`--category`、`--quota`、`--used-percent`（0–100）、`--expires-on`、`--idle-deadline`（固定闲置删除日）、`--idle-after-days`（连续多少天未使用即删）、`--last-used-on`、`--url`（仅 http/https）、`--notes`。日期均为 `YYYY-MM-DD`。
 
-注意：`add` 会读取现有配置、追加新资源后**整文件覆盖写回**（同目录临时文件 + `os.replace` 原子写，权限 0600）；名称与已有资源重名（不分大小写）会被拒绝。配置不存在时自动创建。`add`/`touch` 的读-改-写全程持有文件锁（Unix `flock`，锁文件为同目录 `<配置文件名>.lock`），并发运行不会丢更新；无 `flock` 的平台（如 Windows）降级为无锁，原子写仍保证文件不损坏。
+注意：`add` 会读取现有配置、追加新资源后**整文件覆盖写回**（同目录临时文件 + `os.replace` 原子写，权限 0600）；名称与已有资源重名（不分大小写）会被拒绝。配置不存在时自动创建。`add`/`touch` 的读-改-写全程持有文件锁（Unix `flock`，锁文件为同目录 `<配置文件名>.lock`），并发运行不会丢更新；无 `flock` 的平台（如 Windows）降级为无锁，原子写仍保证文件不损坏。锁文件 `<配置文件名>.lock`（权限 0600）会保留在配置同目录（删除会引入竞态），不要提交到版本库——本仓库 `.gitignore` 已忽略 `*.lock`，自己建仓库时也记得加。
 
 ## 记录真实使用
 
@@ -183,14 +183,14 @@ python3 -m freebie_radar report --format html -o dashboard.html
 | `url` | 字符串 | 控制台链接，仅允许 http/https |
 | `notes` | 字符串 | 备注 |
 
-校验是严格的：未知字段、类型错误、`used_percent` 超出 0–100（含超大整数）、非法日期、日期组合溢出、非 http/https 或内嵌凭据的链接、JSON 重复键都会报错，并指出是第几个资源的哪个字段。
+校验是严格的：未知字段、类型错误、`used_percent` 超出 0–100（含超大整数）、非法日期、日期组合溢出、非 http/https 或内嵌凭据的链接、JSON 重复键都会报错。资源级错误会指出是第几个资源的哪个字段；顶层结构错误与重复键只报出键名。
 
 ## 开发
 
 ```bash
 python3 -m pip install -e ".[dev]"
 
-# 测试（83 个用例，覆盖 CLI 五个命令、校验、阈值边界、转义、原子写与文件锁）
+# 测试（94 个用例，覆盖 CLI 五个命令、校验、阈值边界、转义、原子写与文件锁）
 python3 -m unittest discover -s tests -v
 
 # 覆盖率（门槛 95%，含分支覆盖）

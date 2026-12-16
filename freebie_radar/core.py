@@ -39,11 +39,13 @@ _SAFE_URL_SCHEMES = {"http", "https"}
 def is_safe_url(url: str) -> bool:
     """只允许 http/https 且带主机名的 URL。
 
-    拒绝：空白/控制字符（含 Cf 类双向控制符）、netloc 内嵌凭据
-    （user:pass@host）、非法端口、非法 IPv6 等 urlparse 异常。
+    拒绝：空白与 Cc/Cf/Cs 类控制字符（含 Cf 类双向控制符）、netloc
+    内嵌凭据（user:pass@host）、非法端口、非法 IPv6 等 urlparse 异常。
+    私有使用区（Co）与未分配码位（Cn）不拒绝。
     """
     if not url or any(
-        ch.isspace() or unicodedata.category(ch).startswith("C") for ch in url
+        ch.isspace() or unicodedata.category(ch) in {"Cc", "Cf", "Cs"}
+        for ch in url
     ):
         return False
     try:
@@ -100,7 +102,7 @@ class Resource:
 
         if not isinstance(data, dict):
             raise fail(f"资源必须是 JSON 对象，实际是 {type(data).__name__}")
-        unknown = sorted(set(data) - _KNOWN_FIELDS)
+        unknown = sorted(str(key) for key in data if key not in _KNOWN_FIELDS)
         if unknown:
             raise fail(f"未知字段：{', '.join(unknown)}")
 
@@ -135,7 +137,12 @@ class Resource:
             # 先做范围检查再转 float，避免超大整数（如 10**400）溢出
             if isinstance(used, int):
                 if not 0 <= used <= 100:
-                    raise fail("字段 used_percent 必须在 0–100 之间")
+                    shown = str(used)
+                    if len(shown) > 20:  # 超大整数不把整串数字刷进错误信息
+                        shown = f"{shown[:20]}…（共 {len(shown)} 位）"
+                    raise fail(
+                        f"字段 used_percent 必须在 0–100 之间，实际是 {shown}"
+                    )
             elif not math.isfinite(used) or not 0 <= used <= 100:
                 raise fail(f"字段 used_percent 必须在 0–100 之间，实际是 {used:g}")
             used = float(used)
@@ -225,10 +232,7 @@ def load_resources(path: str | Path) -> list[Resource]:
     target = Path(path)
     if target.is_dir():
         raise ValueError(f"配置文件路径是目录，不是文件：{path}")
-    try:
-        raw = target.read_bytes()
-    except IsADirectoryError:
-        raise ValueError(f"配置文件路径是目录，不是文件：{path}") from None
+    raw = target.read_bytes()
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -325,12 +329,20 @@ def config_lock(path: str | Path) -> Iterator[None]:
     但并发写可能丢更新。锁文件会保留在磁盘上（删除会引入竞态）。
     """
     target = Path(path)
+    # 先校验配置路径再创建锁文件，失败操作不留 .lock 残留
+    if target.is_dir():
+        raise ValueError(f"配置文件路径是目录，不是文件：{path}")
+    parent = target.parent if str(target.parent) else Path(".")
+    if not parent.is_dir():
+        raise OSError(None, f"无法写入文件：{target}（目录不存在：{parent}）")
     if fcntl is None:
         yield
         return
     lock_path = target.with_name(target.name + ".lock")
     try:
-        handle = lock_path.open("a+", encoding="utf-8")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        os.fchmod(fd, 0o600)  # 已存在的旧锁文件也统一权限
+        handle = os.fdopen(fd, "a+", encoding="utf-8")
     except OSError as exc:
         raise OSError(
             exc.errno, f"无法写入文件：{target}（{exc.strerror or exc}）"

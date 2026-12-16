@@ -71,7 +71,9 @@ def _parse_date_arg(value: str) -> date:
         raise argparse.ArgumentTypeError(f"不是有效日期：{value!r}") from None
 
 
-def _add_global_options(parser: argparse.ArgumentParser) -> None:
+def _add_global_options(
+    parser: argparse.ArgumentParser, *, allow_today: bool = True
+) -> None:
     # default=SUPPRESS：让 -c/--today 放在子命令前后都生效，后出现的值优先
     parser.add_argument(
         "-c",
@@ -79,13 +81,18 @@ def _add_global_options(parser: argparse.ArgumentParser) -> None:
         default=argparse.SUPPRESS,
         help=f"配置文件路径（默认 {DEFAULT_CONFIG}；可放在子命令前后）",
     )
+    # 写命令 add/touch：--today 仍注册以便中文拒绝，但 help 不展示，
+    # 避免帮助里出现一个必然报错的选项
     parser.add_argument(
         "--today",
         type=_parse_date_arg,
         default=argparse.SUPPRESS,
         metavar="YYYY-MM-DD",
-        help="只读命令（scan/list/report）的基准日，默认今天；"
-        "写命令 add/touch 不接受此选项",
+        help=(
+            "基准日，默认今天（只读命令专用）"
+            if allow_today
+            else argparse.SUPPRESS
+        ),
     )
 
 
@@ -107,7 +114,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_global_options(listing)
 
     add = sub.add_parser("add", help="添加一个免费资源（会覆盖写回配置文件）")
-    _add_global_options(add)
+    _add_global_options(add, allow_today=False)
     add.add_argument("name", help="资源名称（不能与已有资源重名）")
     add.add_argument("--category", default="other", help="分类（默认 other）")
     add.add_argument("--quota", default="", help="额度说明，如 '1 TB'")
@@ -127,7 +134,7 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--notes", default="", help="备注（不要写密码/Token/Cookie）")
 
     touch = sub.add_parser("touch", help="记录资源被真实使用过（默认今天）")
-    _add_global_options(touch)
+    _add_global_options(touch, allow_today=False)
     touch.add_argument("name", help="资源名称")
     touch.add_argument(
         "--date",
@@ -161,22 +168,23 @@ def _load_required(path: str) -> list[Resource]:
 
 
 def _do_add(args: argparse.Namespace, config: str) -> int:
+    # 先校验新资源再加锁，参数错误时不创建锁文件
+    item = Resource.from_dict(
+        {
+            "name": args.name,
+            "category": args.category,
+            "quota": args.quota,
+            "used_percent": args.used_percent,
+            "expires_on": args.expires_on,
+            "idle_deadline": args.idle_deadline,
+            "idle_after_days": args.idle_after_days,
+            "last_used_on": args.last_used_on,
+            "url": args.url,
+            "notes": args.notes,
+        }
+    )
     with config_lock(config):
         resources = _load_or_empty(config)
-        item = Resource.from_dict(
-            {
-                "name": args.name,
-                "category": args.category,
-                "quota": args.quota,
-                "used_percent": args.used_percent,
-                "expires_on": args.expires_on,
-                "idle_deadline": args.idle_deadline,
-                "idle_after_days": args.idle_after_days,
-                "last_used_on": args.last_used_on,
-                "url": args.url,
-                "notes": args.notes,
-            }
-        )
         if any(r.name.casefold() == item.name.casefold() for r in resources):
             raise ValueError(f"资源已存在：{item.name}")
         resources.append(item)

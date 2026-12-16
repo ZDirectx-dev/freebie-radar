@@ -307,6 +307,25 @@ class OverflowAndUrlHardeningTests(unittest.TestCase):
         self.assertTrue(is_safe_url("https://example.com:8443/x?y=1"))
         self.assertTrue(is_safe_url("http://[::1]:8080/x"))
 
+    def test_url_private_use_and_unassigned_codepoints_allowed(self):
+        # Co（私有使用区）与 Cn（未分配）不拒绝，只有 Cc/Cf/Cs 控制类拒绝
+        self.assertTrue(is_safe_url("https://example.com/\ue000"))
+        self.assertTrue(is_safe_url("https://example.com/\u0378"))
+        self.assertFalse(is_safe_url("https://example.com/\u0007"))  # Cc
+        self.assertFalse(is_safe_url("https://example.com/\ud800"))  # Cs
+
+    def test_non_string_key_chinese_error_not_type_error(self):
+        with self.assertRaisesRegex(ValueError, "未知字段"):
+            Resource.from_dict({1: "x", "name": "A"})
+        with self.assertRaisesRegex(ValueError, "未知字段"):
+            Resource.from_dict({(1, 2): "x", "name": "A"})
+
+    def test_used_percent_int_error_includes_actual_value(self):
+        with self.assertRaisesRegex(ValueError, "实际是 150"):
+            make(used_percent=150)
+        with self.assertRaisesRegex(ValueError, "实际是 -10"):
+            make(used_percent=-10)
+
 
 class LoadHardeningTests(unittest.TestCase):
     def setUp(self):
@@ -392,6 +411,31 @@ class ConfigLockTests(unittest.TestCase):
             with mock.patch.object(core, "fcntl", None), core.config_lock(config):
                 pass
             self.assertFalse((Path(tmp) / "freebies.json.lock").exists())
+
+    def test_lock_directory_config_leaves_no_lock_file(self):
+        from freebie_radar.core import config_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            adir = Path(tmp) / "adir"
+            adir.mkdir()
+            with self.assertRaisesRegex(ValueError, "目录"), config_lock(adir):
+                pass
+            self.assertFalse((Path(tmp) / "adir.lock").exists())
+
+    def test_lock_file_mode_0600(self):
+        import os
+        import stat
+
+        from freebie_radar.core import config_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            lock = Path(tmp) / "freebies.json.lock"
+            lock.touch(mode=0o644)  # 旧锁文件权限也应被统一
+            with config_lock(config):
+                pass
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
 
     def test_lock_missing_dir_names_config(self):
         from freebie_radar.core import config_lock
