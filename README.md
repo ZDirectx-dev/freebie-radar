@@ -190,7 +190,7 @@ python3 -m freebie_radar report --format html -o dashboard.html
 ```bash
 python3 -m pip install -e ".[dev]"
 
-# 测试（115 个用例，覆盖 CLI 五个命令、校验、阈值边界、转义、原子写与文件锁）
+# 测试（120 个用例，覆盖 CLI 五个命令、校验、阈值边界、转义、原子写与文件锁）
 python3 -m unittest discover -s tests -v
 
 # 覆盖率（门槛 95%，含分支覆盖）

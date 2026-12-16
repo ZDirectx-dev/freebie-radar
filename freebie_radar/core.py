@@ -272,6 +272,16 @@ def load_resources(path: str | Path) -> list[Resource]:
     return resources
 
 
+def _errno_or_eio(exc: OSError) -> int:
+    """包装 OSError 时保留原 errno，仅在缺失时兜底 EIO。
+
+    fdopen 对 FIFO 等抛的 OSError 可能没有 errno（None），直接沿用会
+    打印出 [Errno None]，故兜底 EIO；errno=0 表示「无错误码」，
+    是调用方给出的明确值，原样保留、不改写成 EIO。
+    """
+    return exc.errno if exc.errno is not None else errno.EIO
+
+
 def atomic_write_text(path: str | Path, content: str, mode: int = 0o600) -> None:
     """同目录临时文件 + fsync + os.replace 原子写，失败不截断原文件。
 
@@ -285,7 +295,7 @@ def atomic_write_text(path: str | Path, content: str, mode: int = 0o600) -> None
         )
     except OSError as exc:
         raise OSError(
-            exc.errno, f"无法写入文件：{target}（{exc.strerror or exc}）"
+            _errno_or_eio(exc), f"无法写入文件：{target}（{exc.strerror or exc}）"
         ) from None
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -295,13 +305,13 @@ def atomic_write_text(path: str | Path, content: str, mode: int = 0o600) -> None
         os.chmod(tmp_name, mode)
         os.replace(tmp_name, target)
     except OSError as exc:
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(BaseException):
             os.unlink(tmp_name)
         raise OSError(
-            exc.errno, f"无法写入文件：{target}（{exc.strerror or exc}）"
+            _errno_or_eio(exc), f"无法写入文件：{target}（{exc.strerror or exc}）"
         ) from None
     except BaseException:
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(BaseException):
             os.unlink(tmp_name)
         raise
     try:  # 尽量把目录项也刷盘；个别文件系统不支持则忽略
@@ -363,23 +373,29 @@ def config_lock(path: str | Path) -> Iterator[None]:
         fd = None  # 所有权已移交 handle
     except BaseException as exc:
         # OSError 与 KeyboardInterrupt 等非 OSError 都要关 fd、清理
-        # 本次新建的锁；清理失败只吞掉，不掩盖原异常
+        # 本次新建的锁；清理本身再抛任何异常（含 Ctrl+C 落在清理
+        # 阶段）都只吞掉，绝不掩盖原异常
         if fd is not None:
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(BaseException):
                 os.close(fd)
         if created:
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(BaseException):
                 os.unlink(lock_path)
         if not isinstance(exc, OSError):
             raise
         detail = exc.strerror or str(exc)
         if lock_path.is_symlink():  # 悬空 symlink 等场景指出真实目标
-            with contextlib.suppress(OSError):
-                detail += f"；锁路径是符号链接，指向 {os.readlink(lock_path)}"
-        # fdopen 对 FIFO 等抛的 OSError 可能没有 errno，兜底 EIO，
-        # 避免打印出 [Errno None]
+            # 相对目标相对于锁文件所在目录（不是 CWD），故同时给出
+            # realpath 解析出的绝对路径，避免排查时找错基准；
+            # readlink/realpath 失败（含非 OSError）只放弃提示，
+            # 不掩盖原异常
+            with contextlib.suppress(BaseException):
+                detail += (
+                    f"；锁路径是符号链接，指向 {os.readlink(lock_path)}"
+                    f"（解析为绝对路径 {os.path.realpath(lock_path)}）"
+                )
         raise OSError(
-            exc.errno or errno.EIO,
+            _errno_or_eio(exc),
             f"无法创建锁文件：{lock_path}（{detail}）",
         ) from None
     with handle:
@@ -387,14 +403,14 @@ def config_lock(path: str | Path) -> Iterator[None]:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
         except OSError as exc:
             raise OSError(
-                exc.errno or errno.EIO,
+                _errno_or_eio(exc),
                 f"无法获取文件锁：{lock_path}（{exc.strerror or exc}）",
             ) from None
         try:
             yield
         finally:
             # 解锁失败不掩盖临界区内的异常；handle 关闭时也会释放锁
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(BaseException):
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 

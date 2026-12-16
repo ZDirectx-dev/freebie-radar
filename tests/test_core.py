@@ -681,5 +681,114 @@ class ConfigLockTests(unittest.TestCase):
             self.assertIn(str(missing), str(ctx.exception))  # 指出真实目标
             self.assertTrue(lock.is_symlink())  # 他人已有的 symlink 不能删
 
+    def test_lock_cleanup_keyboard_interrupt_does_not_mask_original(self):
+        from unittest import mock
+
+        from freebie_radar.core import config_lock
+
+        # unlink 清理阶段抛 KeyboardInterrupt：原 PermissionError 保留
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            lock = Path(tmp) / "freebies.json.lock"
+            with mock.patch(
+                "freebie_radar.core.os.fchmod",
+                side_effect=PermissionError(13, "denied"),
+            ), mock.patch(
+                "freebie_radar.core.os.unlink",
+                side_effect=KeyboardInterrupt("cleanup"),
+            ), self.assertRaises(OSError) as ctx, config_lock(config):
+                pass
+            self.assertIn("denied", str(ctx.exception))
+            self.assertTrue(lock.exists())  # 清理被中断，锁残留是已知代价
+        # close 清理阶段抛 KeyboardInterrupt：原异常保留，fd 由测试收尾关闭
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            captured = []
+
+            def deny(fd, _mode):
+                captured.append(fd)
+                raise PermissionError(13, "denied")
+
+            try:
+                with mock.patch(
+                    "freebie_radar.core.os.fchmod", side_effect=deny
+                ), mock.patch(
+                    "freebie_radar.core.os.close",
+                    side_effect=KeyboardInterrupt("cleanup"),
+                ), self.assertRaises(OSError) as ctx, config_lock(config):
+                    pass
+            finally:
+                for fd in captured:
+                    os.close(fd)
+            self.assertIn("denied", str(ctx.exception))
+
+    def test_lock_readlink_failure_does_not_mask_original(self):
+        import errno
+        from unittest import mock
+
+        from freebie_radar.core import config_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            lock = Path(tmp) / "freebies.json.lock"
+            try:
+                lock.symlink_to(Path(tmp) / "gone" / "real.lock")
+            except (OSError, NotImplementedError):
+                self.skipTest("平台不支持 symlink")
+            with mock.patch(
+                "freebie_radar.core.os.readlink",
+                side_effect=RuntimeError("readlink boom"),
+            ), self.assertRaises(OSError) as ctx, config_lock(config):
+                pass
+            # readlink 抛非 OSError 只放弃 symlink 提示，不掩盖原异常
+            self.assertEqual(ctx.exception.errno, errno.ENOENT)
+            self.assertIn("无法创建锁文件", str(ctx.exception))
+            self.assertTrue(lock.is_symlink())
+
+    def test_lock_relative_symlink_error_shows_absolute_target(self):
+        from freebie_radar.core import config_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            lock = Path(tmp) / "freebies.json.lock"
+            try:
+                lock.symlink_to("gone/real.lock")  # 相对目标
+            except (OSError, NotImplementedError):
+                self.skipTest("平台不支持 symlink")
+            with self.assertRaises(OSError) as ctx, config_lock(config):
+                pass
+            message = str(ctx.exception)
+            self.assertIn("gone/real.lock", message)  # 原始相对目标
+            # 同时给出相对于锁文件所在目录解析出的绝对路径
+            self.assertIn(os.path.realpath(lock), message)
+            self.assertTrue(os.path.isabs(os.path.realpath(lock)))
+
+    def test_lock_errno_zero_preserved_and_none_falls_back(self):
+        import errno
+        from unittest import mock
+
+        from freebie_radar.core import config_lock
+
+        # errno=0 是明确值，原样保留，不改写成 EIO
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            with mock.patch(
+                "freebie_radar.core.os.fchmod",
+                side_effect=OSError(0, "zero errno"),
+            ), self.assertRaises(OSError) as ctx, config_lock(config):
+                pass
+            self.assertEqual(ctx.exception.errno, 0)
+            self.assertIn("[Errno 0]", str(ctx.exception))
+        # flock 抛无 errno 的 OSError 时兜底 EIO，不出现 [Errno None]
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            with mock.patch(
+                "freebie_radar.core.fcntl.flock",
+                side_effect=OSError("locked"),
+            ), self.assertRaises(OSError) as ctx, config_lock(config):
+                pass
+            self.assertEqual(ctx.exception.errno, errno.EIO)
+            self.assertNotIn("[Errno None]", str(ctx.exception))
+
 if __name__ == "__main__":
     unittest.main()

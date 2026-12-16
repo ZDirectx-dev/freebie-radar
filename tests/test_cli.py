@@ -205,11 +205,25 @@ class CliTests(CliTestBase, unittest.TestCase):
         self.assertIn("freebie-radar", out.getvalue())
 
     def test_module_entry_point(self):
+        import importlib
+
+        # 普通 import 走守卫假分支（不执行 main），runpy 走真分支
+        importlib.import_module("freebie_radar.__main__")
         out = io.StringIO()
         with mock.patch.object(sys, "argv", ["freebie-radar", "--version"]), \
                 contextlib.redirect_stdout(out), \
                 self.assertRaises(SystemExit) as ctx:
             runpy.run_module("freebie_radar", run_name="__main__")
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertIn("freebie-radar", out.getvalue())
+
+    def test_cli_module_entry_point(self):
+        # python -m freebie_radar.cli 入口守卫同样可达
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", ["freebie-radar", "--version"]), \
+                contextlib.redirect_stdout(out), \
+                self.assertRaises(SystemExit) as ctx:
+            runpy.run_module("freebie_radar.cli", run_name="__main__")
         self.assertEqual(ctx.exception.code, 0)
         self.assertIn("freebie-radar", out.getvalue())
 
@@ -499,7 +513,7 @@ class ExitCodeAndTodaySemanticsTests(CliTestBase, unittest.TestCase):
             "importlib.metadata.version", side_effect=PackageNotFoundError
         ):
             reloaded = importlib.reload(freebie_radar)
-            self.assertEqual(reloaded.__version__, "0.2.4")
+            self.assertEqual(reloaded.__version__, "0.2.5")
         importlib.reload(freebie_radar)
 
 if __name__ == "__main__":
