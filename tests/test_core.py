@@ -1,41 +1,264 @@
+import json
+import math
+import os
+import stat
+import tempfile
 import unittest
-from datetime import date
+from datetime import date, timedelta
+from pathlib import Path
 
-from freebie_radar.core import Resource, assess, assess_all
-from freebie_radar.report import html_report, markdown_report
+from freebie_radar.core import (
+    Resource,
+    assess,
+    assess_all,
+    atomic_write_text,
+    is_safe_url,
+    load_resources,
+    save_resources,
+)
+
+TODAY = date(2026, 12, 16)
+
+
+def make(**kwargs):
+    kwargs.setdefault("name", "R")
+    return Resource.from_dict(kwargs)
+
+
+class ValidationTests(unittest.TestCase):
+    def test_name_required_nonempty_string(self):
+        for bad in ({}, {"name": "   "}, {"name": None}, {"name": 123}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                Resource.from_dict(bad)
+
+    def test_text_fields_reject_null_and_non_string(self):
+        for field in ("category", "quota", "url", "notes"):
+            for value in (None, 42, ["x"]):
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    make(**{field: value})
+
+    def test_empty_category_rejected(self):
+        with self.assertRaises(ValueError):
+            make(category="  ")
+
+    def test_unknown_field_rejected(self):
+        with self.assertRaisesRegex(ValueError, "未知字段.*bogus"):
+            make(bogus=1)
+
+    def test_non_dict_rejected(self):
+        with self.assertRaises(ValueError):
+            Resource.from_dict("oops")
+
+    def test_used_percent_validation(self):
+        for bad in (-10, 150, "50", "nan", "inf", True, math.nan, math.inf, -math.inf):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                make(used_percent=bad)
+        self.assertEqual(make(used_percent=0).used_percent, 0.0)
+        self.assertEqual(make(used_percent=100).used_percent, 100.0)
+        self.assertIsNone(make(used_percent=None).used_percent)
+
+    def test_idle_after_days_validation(self):
+        for bad in (0, -1, True, 1.5, "30", 10**9):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                make(idle_after_days=bad)
+        self.assertEqual(make(idle_after_days=14).idle_after_days, 14)
+
+    def test_date_validation_with_field_context(self):
+        for field in ("expires_on", "idle_deadline", "last_used_on"):
+            for bad in ("03/15/2027", "2027-02-30", "20270315", 20270315, ""):
+                with self.subTest(field=field, bad=bad), self.assertRaisesRegex(
+                    ValueError, field
+                ):
+                    make(**{field: bad})
+        self.assertEqual(
+            make(expires_on="2027-03-15").expires_on, date(2027, 3, 15)
+        )
+
+    def test_url_scheme_whitelist(self):
+        for bad in (
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "ftp://example.com",
+            "//example.com",
+            "https://exa mple.com",
+            "example.com",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                make(url=bad)
+        self.assertEqual(make(url="https://example.com/x").url, "https://example.com/x")
+        self.assertTrue(is_safe_url("http://example.com"))
+        self.assertFalse(is_safe_url("javascript:alert(1)"))
+
+    def test_round_trip(self):
+        item = make(
+            category="cloud",
+            quota="1 TB",
+            used_percent=42,
+            expires_on="2027-03-15",
+            idle_after_days=14,
+            last_used_on="2026-12-15",
+            url="https://example.com",
+            notes="备注",
+        )
+        self.assertEqual(Resource.from_dict(item.to_dict()), item)
+
+
+class LoadSaveTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "freebies.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, payload):
+        if isinstance(payload, str):
+            self.path.write_text(payload, encoding="utf-8")
+        else:
+            self.path.write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_load_list_and_object_forms(self):
+        self.write([{"name": "A"}])
+        self.assertEqual([r.name for r in load_resources(self.path)], ["A"])
+        self.write({"resources": [{"name": "B"}]})
+        self.assertEqual([r.name for r in load_resources(self.path)], ["B"])
+
+    def test_non_dict_item_error_has_index(self):
+        self.write({"resources": [{"name": "A"}, "oops"]})
+        with self.assertRaisesRegex(ValueError, r"resources\[1\]"):
+            load_resources(self.path)
+
+    def test_item_error_has_index_context(self):
+        self.write({"resources": [{"name": "A", "used_percent": 150}]})
+        with self.assertRaisesRegex(ValueError, r"第 1 个资源.*used_percent"):
+            load_resources(self.path)
+
+    def test_duplicate_names_case_insensitive(self):
+        self.write({"resources": [{"name": "Cloud"}, {"name": "cloud"}]})
+        with self.assertRaisesRegex(ValueError, "重复"):
+            load_resources(self.path)
+
+    def test_bad_top_level_shapes(self):
+        for payload in ('{"foo": []}', '{"resources": {}}', '"text"', "42", "{not json"):
+            with self.subTest(payload=payload):
+                self.write(payload)
+                with self.assertRaises(ValueError):
+                    load_resources(self.path)
+
+    def test_save_atomic_mode_and_no_temp_left(self):
+        save_resources(self.path, [make(name="A")])
+        self.assertEqual([r.name for r in load_resources(self.path)], ["A"])
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        leftovers = [p for p in Path(self.tmp.name).iterdir() if p != self.path]
+        self.assertEqual(leftovers, [])
+        save_resources(self.path, [make(name="B")])  # overwrite existing
+        self.assertEqual([r.name for r in load_resources(self.path)], ["B"])
+
+    def test_atomic_write_failure_keeps_original(self):
+        self.path.write_text("original", encoding="utf-8")
+        missing_dir_target = Path(self.tmp.name) / "nope" / "x.txt"
+        with self.assertRaises(OSError):
+            atomic_write_text(missing_dir_target, "new")
+        self.assertEqual(self.path.read_text(encoding="utf-8"), "original")
 
 
 class AssessTests(unittest.TestCase):
-    def test_expiring_and_almost_full_is_critical(self):
-        item = Resource.from_dict(
-            {
-                "name": "Cloud",
-                "category": "cloud",
-                "quota": "4 vCPU",
-                "used_percent": 96,
-                "expires_on": "2026-12-18",
-            }
-        )
-        result = assess(item, date(2026, 12, 16))
-        self.assertEqual(result.level, "critical")
-        self.assertEqual(result.days_left, 2)
-        self.assertGreaterEqual(result.score, 75)
-
-    def test_healthy_resource_is_ok(self):
-        item = Resource.from_dict({"name": "Storage", "used_percent": 10})
-        result = assess(item, date(2026, 12, 16))
-        self.assertEqual(result.level, "ok")
-        self.assertEqual(result.score, 0)
-
-    def test_sort_and_reports(self):
-        items = [
-            Resource.from_dict({"name": "Safe"}),
-            Resource.from_dict({"name": "Risky", "idle_deadline": "2026-12-20"}),
+    def test_deadline_threshold_boundaries(self):
+        cases = [
+            (-1, 100), (0, 80), (3, 80), (4, 55), (14, 55), (15, 30),
+            (45, 30), (46, 12), (90, 12), (91, 0),
         ]
-        assessed = assess_all(items, date(2026, 12, 16))
-        self.assertEqual(assessed[0].resource.name, "Risky")
-        self.assertIn("Risky", markdown_report(assessed, date(2026, 12, 16)))
-        self.assertIn("Freebie Radar", html_report(assessed, date(2026, 12, 16)))
+        for offset, expected in cases:
+            with self.subTest(offset=offset):
+                item = make(expires_on=(TODAY + timedelta(days=offset)).isoformat())
+                result = assess(item, TODAY)
+                self.assertEqual(result.raw_score, expected)
+                self.assertEqual(result.days_left, offset)
+                self.assertEqual(result.next_deadline_kind, "expires")
+
+    def test_used_percent_threshold_boundaries(self):
+        cases = [(59.9, 0), (60, 12), (79.9, 12), (80, 28), (94.9, 28),
+                 (95, 45), (100, 45)]
+        for used, expected in cases:
+            with self.subTest(used=used):
+                self.assertEqual(assess(make(used_percent=used), TODAY).raw_score, expected)
+
+    def test_idle_days_threshold_boundaries(self):
+        cases = [(29, 0), (30, 12), (59, 12), (60, 25), (90, 25)]
+        for idle, expected in cases:
+            with self.subTest(idle=idle):
+                item = make(last_used_on=(TODAY - timedelta(days=idle)).isoformat())
+                self.assertEqual(assess(item, TODAY).raw_score, expected)
+
+    def test_levels(self):
+        self.assertEqual(assess(make(), TODAY).level, "ok")
+        self.assertEqual(assess(make(used_percent=80), TODAY).level, "watch")
+        self.assertEqual(
+            assess(make(expires_on="2026-12-20"), TODAY).level, "warning"
+        )
+        self.assertEqual(
+            assess(make(expires_on="2026-12-18", used_percent=96), TODAY).level,
+            "critical",
+        )
+
+    def test_deadline_kind_distinguished_and_earliest_wins(self):
+        item = make(expires_on="2027-06-01", idle_deadline="2027-01-10")
+        result = assess(item, TODAY)
+        self.assertEqual(result.next_deadline, date(2027, 1, 10))
+        self.assertEqual(result.next_deadline_kind, "idle")
+        self.assertIn("闲置删除", result.reasons[0])
+        item2 = make(expires_on="2027-01-10", idle_deadline="2027-06-01")
+        self.assertEqual(assess(item2, TODAY).next_deadline_kind, "expires")
+        self.assertIn("到期", assess(item2, TODAY).reasons[0])
+
+    def test_idle_after_days_linkage_and_touch_extends(self):
+        item = make(idle_after_days=14, last_used_on="2026-12-10")
+        self.assertEqual(item.effective_idle_deadline, date(2026, 12, 24))
+        self.assertEqual(assess(item, TODAY).days_left, 8)
+        touched = Resource.from_dict(
+            {**item.to_dict(), "last_used_on": "2026-12-16"}
+        )
+        self.assertEqual(touched.effective_idle_deadline, date(2026, 12, 30))
+
+    def test_effective_idle_deadline_takes_earliest(self):
+        item = make(
+            idle_deadline="2027-03-02",
+            idle_after_days=90,
+            last_used_on="2026-12-01",
+        )
+        self.assertEqual(item.effective_idle_deadline, date(2027, 3, 1))
+        fixed_only = make(idle_deadline="2027-03-02", idle_after_days=90)
+        self.assertEqual(fixed_only.effective_idle_deadline, date(2027, 3, 2))
+
+    def test_idle_after_days_without_last_used_warns(self):
+        result = assess(make(idle_after_days=14), TODAY)
+        self.assertGreater(result.score, 0)
+        self.assertIn("未记录上次使用日期", result.reasons[0])
+
+    def test_future_last_used_warns(self):
+        result = assess(make(last_used_on="2030-01-01"), TODAY)
+        self.assertEqual(result.level, "watch")
+        self.assertIn("未来", result.reasons[0])
+
+    def test_raw_score_preserves_sort_distinction(self):
+        merely_expired = make(name="A", expires_on="2026-12-01")
+        much_worse = make(
+            name="B",
+            expires_on="2026-12-01",
+            used_percent=99,
+            last_used_on="2026-01-01",
+        )
+        assessed = assess_all([merely_expired, much_worse], TODAY)
+        self.assertEqual([a.resource.name for a in assessed], ["B", "A"])
+        self.assertEqual(assessed[0].score, 100)
+        self.assertGreater(assessed[0].raw_score, 100)
+        self.assertEqual(assessed[1].raw_score, 100)
+
+    def test_healthy_is_ok(self):
+        result = assess(make(used_percent=10), TODAY)
+        self.assertEqual((result.level, result.score), ("ok", 0))
+        self.assertIsNone(result.next_deadline)
 
 
 if __name__ == "__main__":

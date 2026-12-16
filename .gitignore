@@ -11,3 +11,6 @@ dashboard.html
 .env
 *.token
 *.cookie
+.coverage
+.mypy_cache/
+.ruff_cache/

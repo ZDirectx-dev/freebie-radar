@@ -1,0 +1,124 @@
+import unittest
+from datetime import date
+
+from freebie_radar.core import Resource, assess, assess_all
+from freebie_radar.report import (
+    deadline_text,
+    html_report,
+    markdown_report,
+    terminal_report,
+)
+
+TODAY = date(2026, 12, 16)
+
+
+def assessed_one(**kwargs):
+    kwargs.setdefault("name", "R")
+    return assess(Resource.from_dict(kwargs), TODAY)
+
+
+class TerminalReportTests(unittest.TestCase):
+    def test_empty(self):
+        self.assertIn("还没有资源", terminal_report([]))
+
+    def test_shows_deadline_date_and_kind(self):
+        out = terminal_report([assessed_one(idle_deadline="2027-01-10")])
+        self.assertIn("最近期限：2027-01-10 闲置删除（25 天后）", out)
+
+    def test_raw_score_shown_when_capped(self):
+        item = assessed_one(
+            expires_on="2026-12-01", used_percent=99, last_used_on="2026-01-01"
+        )
+        self.assertIn("原始分", terminal_report([item]))
+
+    def test_unsafe_url_hidden_even_if_constructed_directly(self):
+        item = assess(Resource(name="X", url="javascript:alert(1)"), TODAY)
+        out = terminal_report([item])
+        self.assertNotIn("javascript:", out)
+        self.assertIn("已隐藏", out)
+
+
+class MarkdownReportTests(unittest.TestCase):
+    def test_empty(self):
+        self.assertIn("暂无资源", markdown_report([], TODAY))
+
+    def test_injection_escaped(self):
+        item = assessed_one(
+            name="A|B](http://evil)",
+            category="x|y",
+            quota="1|2",
+            url="https://example.com/a_(b)",
+        )
+        out = markdown_report([item], TODAY)
+        self.assertIn(r"A\|B\](http://evil)", out)
+        self.assertNotIn("[A|B](http://evil)]", out)
+        self.assertIn("x\\|y", out)
+        # 合法链接保留，括号已编码
+        self.assertIn("(<https://example.com/a_%28b%29>)", out)
+        # 表格行仍只有 8 个未转义竖线（7 列）
+        row = [ln for ln in out.splitlines() if "evil" in ln][0]
+        self.assertEqual(row.replace("\\|", "").count("|"), 8)
+
+    def test_newline_and_html_in_name_neutralized(self):
+        item = assess(Resource(name="a\nb<script>alert(1)</script>"), TODAY)
+        out = markdown_report([item], TODAY)
+        self.assertNotIn("<script>", out)
+        self.assertIn("&lt;script&gt;", out)
+        rows = [ln for ln in out.splitlines() if ln.startswith("|")]
+        self.assertEqual(len(rows), 3)  # header + separator + 1 row
+
+    def test_javascript_url_not_linked(self):
+        item = assess(Resource(name="X", url="javascript:alert(1)"), TODAY)
+        out = markdown_report([item], TODAY)
+        self.assertNotIn("javascript:", out)
+
+    def test_deadline_column(self):
+        out = markdown_report([assessed_one(expires_on="2027-01-31")], TODAY)
+        self.assertIn("最近期限", out)
+        self.assertIn("2027-01-31 到期（46 天后）", out)
+
+
+class HtmlReportTests(unittest.TestCase):
+    def test_empty(self):
+        self.assertIn("暂无资源", html_report([], TODAY))
+
+    def test_javascript_href_blocked_even_if_constructed_directly(self):
+        item = assess(Resource(name="X", url="javascript:alert(1)"), TODAY)
+        out = html_report([item], TODAY)
+        self.assertNotIn("javascript:", out)
+        self.assertNotIn("<a href", out)
+
+    def test_name_escaped_and_safe_link_kept(self):
+        item = assessed_one(name="<b>X</b>", url="https://example.com/?a=1&b=2")
+        out = html_report([item], TODAY)
+        self.assertIn("&lt;b&gt;X&lt;/b&gt;", out)
+        self.assertIn('href="https://example.com/?a=1&amp;b=2"', out)
+
+    def test_deadline_and_raw_score_shown(self):
+        item = assessed_one(
+            expires_on="2026-12-01", used_percent=99, last_used_on="2026-01-01"
+        )
+        out = html_report([item], TODAY)
+        self.assertIn("最近期限：2026-12-01 到期（已过 15 天）", out)
+        self.assertIn("原始分", out)
+
+
+class DeadlineTextTests(unittest.TestCase):
+    def test_variants(self):
+        self.assertEqual(deadline_text(assessed_one()), "")
+        self.assertIn("就是今天", deadline_text(assessed_one(expires_on="2026-12-16")))
+        self.assertIn("已过 1 天", deadline_text(assessed_one(expires_on="2026-12-15")))
+
+    def test_sort_and_reports_smoke(self):
+        items = [
+            Resource.from_dict({"name": "Safe"}),
+            Resource.from_dict({"name": "Risky", "idle_deadline": "2026-12-20"}),
+        ]
+        assessed = assess_all(items, TODAY)
+        self.assertEqual(assessed[0].resource.name, "Risky")
+        self.assertIn("Risky", markdown_report(assessed, TODAY))
+        self.assertIn("Freebie Radar", html_report(assessed, TODAY))
+
+
+if __name__ == "__main__":
+    unittest.main()
