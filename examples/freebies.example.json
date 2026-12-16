@@ -1,0 +1,37 @@
+{
+    "resources": [
+        {
+            "category": "cloud",
+            "expires_on": "2027-03-15",
+            "idle_deadline": null,
+            "last_used_on": "2026-12-15",
+            "name": "Example Cloud",
+            "notes": "\u793a\u4f8b\u6570\u636e\uff0c\u8bf7\u66ff\u6362\u6210\u81ea\u5df1\u7684\u8d44\u6e90",
+            "quota": "4 vCPU / 8 GB RAM",
+            "url": "https://example.com/cloud",
+            "used_percent": 35
+        },
+        {
+            "category": "storage",
+            "expires_on": null,
+            "idle_deadline": "2027-03-02",
+            "last_used_on": "2026-12-01",
+            "name": "Example Storage",
+            "notes": "\u9650\u65f6\u7a7a\u95f4\u548c\u6c38\u4e45\u7a7a\u95f4\u6700\u597d\u5206\u5f00\u8bb0\u5f55",
+            "quota": "1 TB",
+            "url": "https://example.com/storage",
+            "used_percent": 82
+        },
+        {
+            "category": "ai",
+            "expires_on": "2027-01-31",
+            "idle_deadline": null,
+            "last_used_on": "2026-12-16",
+            "name": "Example AI Credits",
+            "notes": "\u79ef\u5206\u8fc7\u671f\u524d\u8bb0\u5f97\u771f\u5b9e\u4f7f\u7528",
+            "quota": "5000 credits",
+            "url": "https://example.com/ai",
+            "used_percent": 12
+        }
+    ]
+}
