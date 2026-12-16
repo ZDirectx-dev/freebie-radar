@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import math
 import os
@@ -327,6 +328,9 @@ def config_lock(path: str | Path) -> Iterator[None]:
     Unix 上用 fcntl.flock 锁住同目录的 ``<配置文件名>.lock``；
     无 fcntl 的平台（如 Windows）降级为无锁，原子写仍保证文件不损坏，
     但并发写可能丢更新。锁文件会保留在磁盘上（删除会引入竞态）。
+
+    注意：本锁**不可重入**。flock 按打开的文件描述绑定，同一进程
+    （含同一线程）嵌套获取同一配置的锁会阻塞死锁；调用方不要嵌套。
     """
     target = Path(path)
     # 先校验配置路径再创建锁文件，失败操作不留 .lock 残留
@@ -334,18 +338,35 @@ def config_lock(path: str | Path) -> Iterator[None]:
         raise ValueError(f"配置文件路径是目录，不是文件：{path}")
     parent = target.parent if str(target.parent) else Path(".")
     if not parent.is_dir():
-        raise OSError(None, f"无法写入文件：{target}（目录不存在：{parent}）")
+        raise OSError(
+            errno.ENOENT, f"无法写入文件：{target}（目录不存在：{parent}）"
+        )
     if fcntl is None:
         yield
         return
     lock_path = target.with_name(target.name + ".lock")
+    # O_EXCL 区分「本次新建」与「他人已有」：初始化失败时只清理自己
+    # 新建的锁文件，绝不删除已有锁（删锁会让等待者锁在孤儿 inode 上）
+    created = False
+    fd: int | None = None
     try:
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            created = True
+        except FileExistsError:
+            fd = os.open(lock_path, os.O_RDWR)
         os.fchmod(fd, 0o600)  # 已存在的旧锁文件也统一权限
         handle = os.fdopen(fd, "a+", encoding="utf-8")
+        fd = None  # 所有权已移交 handle
     except OSError as exc:
+        if fd is not None:  # fchmod/fdopen 失败时别泄漏 fd
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if created:
+            with contextlib.suppress(OSError):
+                os.unlink(lock_path)
         raise OSError(
-            exc.errno, f"无法写入文件：{target}（{exc.strerror or exc}）"
+            exc.errno, f"无法创建锁文件：{lock_path}（{exc.strerror or exc}）"
         ) from None
     with handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)

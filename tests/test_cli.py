@@ -391,6 +391,79 @@ class ExitCodeAndTodaySemanticsTests(CliTestBase, unittest.TestCase):
         self.assertIn("150", err)
         self.assertFalse(Path(self.config + ".lock").exists())
 
+    def test_add_corrupt_config_leaves_no_lock(self):
+        Path(self.config).write_text('{"not json', encoding="utf-8")
+        code, _, err = self.run_cli(["-c", self.config, "add", "X"])
+        self.assertEqual(code, 1)
+        self.assertIn("JSON", err)
+        self.assertFalse(Path(self.config + ".lock").exists())
+
+    def test_touch_corrupt_config_leaves_no_lock(self):
+        Path(self.config).write_text('{"not json', encoding="utf-8")
+        code, _, err = self.run_cli(["-c", self.config, "touch", "X"])
+        self.assertEqual(code, 1)
+        self.assertIn("JSON", err)
+        self.assertFalse(Path(self.config + ".lock").exists())
+
+    def test_add_duplicate_and_touch_missing_leave_no_lock(self):
+        Path(self.config).write_text(
+            json.dumps({"resources": [{"name": "My Cloud"}]}),
+            encoding="utf-8",
+        )
+        code, _, err = self.run_cli(["-c", self.config, "add", "my cloud"])
+        self.assertEqual(code, 1)
+        self.assertIn("已存在", err)
+        code, _, err = self.run_cli(["-c", self.config, "touch", "Nope"])
+        self.assertEqual(code, 1)
+        self.assertIn("找不到资源", err)
+        self.assertFalse(Path(self.config + ".lock").exists())
+
+    def test_bad_date_format_chinese_error_exit_1(self):
+        self.add_cloud()
+        with self.assertRaises(SystemExit) as ctx, contextlib.redirect_stderr(
+            io.StringIO()
+        ) as err:
+            main(["-c", self.config, "scan", "--today", "2026/12/16"])
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn("YYYY-MM-DD", err.getvalue())
+
+    def test_add_duplicate_appearing_after_precheck_rejected_in_lock(self):
+        from freebie_radar.core import Resource
+
+        # 模拟预检后、加锁前并发加入同名资源：锁内复检必须拒绝
+        with mock.patch.object(
+            cli,
+            "_load_or_empty",
+            side_effect=[[], [Resource(name="X")]],
+        ):
+            code, _, err = self.run_cli(["-c", self.config, "add", "X"])
+        self.assertEqual(code, 1)
+        self.assertIn("已存在", err)
+
+    def test_touch_second_resource_without_idle_deadline(self):
+        Path(self.config).write_text(
+            json.dumps(
+                {"resources": [{"name": "A"}, {"name": "B"}]}
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch.object(cli, "_real_today", return_value=date(2026, 12, 16)):
+            code, out, _ = self.run_cli(["-c", self.config, "touch", "B"])
+        self.assertEqual(code, 0)
+        self.assertIn("已记录真实使用：B", out)
+        self.assertNotIn("闲置删除日", out)
+
+    def test_file_not_found_with_filename_chinese_error(self):
+        Path(self.config).write_text('{"resources": []}', encoding="utf-8")
+        with mock.patch.object(
+            cli,
+            "load_resources",
+            side_effect=FileNotFoundError(2, "gone", "gone.json"),
+        ):
+            code, _, err = self.run_cli(["-c", self.config, "scan"])
+        self.assertEqual(code, 1)
+        self.assertIn("找不到文件：gone.json", err)
+
     def test_lock_file_mode_0600_after_add(self):
         self.add_cloud()
         lock = Path(self.config + ".lock")
@@ -424,7 +497,7 @@ class ExitCodeAndTodaySemanticsTests(CliTestBase, unittest.TestCase):
             "importlib.metadata.version", side_effect=PackageNotFoundError
         ):
             reloaded = importlib.reload(freebie_radar)
-            self.assertEqual(reloaded.__version__, "0.2.2")
+            self.assertEqual(reloaded.__version__, "0.2.3")
         importlib.reload(freebie_radar)
 
 if __name__ == "__main__":

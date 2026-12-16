@@ -379,6 +379,54 @@ class LoadHardeningTests(unittest.TestCase):
         self.assertIn(str(target), str(ctx.exception))
         self.assertNotIn(".tmp", str(ctx.exception))
 
+    def test_load_missing_resources_key_and_hostless_url(self):
+        self.path.write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "缺少 resources"):
+            load_resources(self.path)
+        self.assertFalse(is_safe_url("https:///path-only"))
+
+    def test_assessment_raw_score_defaults_to_score(self):
+        from freebie_radar.core import Assessment
+
+        item = Assessment(
+            resource=Resource(name="R"),
+            score=42,
+            level="watch",
+            reasons=("x",),
+            next_deadline=None,
+            days_left=None,
+        )
+        self.assertEqual(item.raw_score, 42)
+
+    def test_atomic_write_dir_fsync_failure_ignored(self):
+        import os as real_os
+        from unittest import mock
+
+        target = Path(self.tmp.name) / "out.html"
+        real_open = real_os.open
+
+        def flaky_open(path, flags, *args, **kwargs):
+            if flags == real_os.O_RDONLY:  # 只让目录 fsync 的 open 失败
+                raise OSError(5, "io error")
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch("freebie_radar.core.os.open", side_effect=flaky_open):
+            atomic_write_text(target, "new")
+        self.assertEqual(target.read_text(encoding="utf-8"), "new")
+
+    def test_atomic_write_interrupt_cleans_temp_and_propagates(self):
+        from unittest import mock
+
+        target = Path(self.tmp.name) / "out.html"
+        target.write_text("original", encoding="utf-8")
+        with mock.patch(
+            "freebie_radar.core.os.replace", side_effect=KeyboardInterrupt
+        ), self.assertRaises(KeyboardInterrupt):
+            atomic_write_text(target, "new")
+        self.assertEqual(target.read_text(encoding="utf-8"), "original")
+        leftovers = [p.name for p in Path(self.tmp.name).iterdir() if p != target]
+        self.assertEqual(leftovers, [])
+
 
 class ConfigLockTests(unittest.TestCase):
     def test_lock_blocks_second_holder_until_released(self):
@@ -438,6 +486,8 @@ class ConfigLockTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
 
     def test_lock_missing_dir_names_config(self):
+        import errno
+
         from freebie_radar.core import config_lock
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -445,6 +495,66 @@ class ConfigLockTests(unittest.TestCase):
             with self.assertRaises(OSError) as ctx, config_lock(config):
                 pass
             self.assertIn(str(config), str(ctx.exception))
+            self.assertEqual(ctx.exception.errno, errno.ENOENT)
+            self.assertNotIn("[Errno None]", str(ctx.exception))
+
+    def test_lock_fchmod_failure_closes_fd_and_removes_new_lock(self):
+        import os
+        from unittest import mock
+
+        from freebie_radar.core import config_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            lock = Path(tmp) / "freebies.json.lock"
+            closed = []
+            real_close = os.close
+
+            def tracking_close(fd):
+                closed.append(fd)
+                real_close(fd)
+
+            with mock.patch(
+                "freebie_radar.core.os.fchmod",
+                side_effect=PermissionError(13, "denied"),
+            ), mock.patch(
+                "freebie_radar.core.os.close", side_effect=tracking_close
+            ), self.assertRaises(OSError) as ctx, config_lock(config):
+                pass
+            self.assertEqual(len(closed), 1)  # fd 已关闭，不泄漏
+            self.assertFalse(lock.exists())  # 本次新建的锁文件已清理
+            self.assertIn(str(lock), str(ctx.exception))
+
+    def test_lock_fchmod_failure_keeps_preexisting_lock(self):
+        from unittest import mock
+
+        from freebie_radar.core import config_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            lock = Path(tmp) / "freebies.json.lock"
+            lock.write_text("keep", encoding="utf-8")
+            with mock.patch(
+                "freebie_radar.core.os.fchmod",
+                side_effect=PermissionError(13, "denied"),
+            ), self.assertRaises(OSError), config_lock(config):
+                pass
+            # 他人已有的锁文件不能删，内容原样保留
+            self.assertEqual(lock.read_text(encoding="utf-8"), "keep")
+
+    def test_lock_path_is_directory_error_names_lock(self):
+        import errno
+
+        from freebie_radar.core import config_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            lock = Path(tmp) / "freebies.json.lock"
+            lock.mkdir()
+            with self.assertRaises(OSError) as ctx, config_lock(config):
+                pass
+            self.assertIn(str(lock), str(ctx.exception))
+            self.assertEqual(ctx.exception.errno, errno.EISDIR)
 
 if __name__ == "__main__":
     unittest.main()

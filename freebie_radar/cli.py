@@ -183,6 +183,11 @@ def _do_add(args: argparse.Namespace, config: str) -> int:
             "notes": args.notes,
         }
     )
+    # 配置内容也在锁外先校验（含重名预检）：配置损坏等失败操作
+    # 不创建锁文件；锁内重读并复检，防止预检与加锁之间被并发改动
+    existing = _load_or_empty(config)
+    if any(r.name.casefold() == item.name.casefold() for r in existing):
+        raise ValueError(f"资源已存在：{item.name}")
     with config_lock(config):
         resources = _load_or_empty(config)
         if any(r.name.casefold() == item.name.casefold() for r in resources):
@@ -193,6 +198,25 @@ def _do_add(args: argparse.Namespace, config: str) -> int:
     return 0
 
 
+def _check_touch_target(
+    resources: list[Resource], name: str, used_on: date, force: bool
+) -> None:
+    """校验 touch 目标存在且日期不倒退（锁外预检与锁内复检共用）。"""
+    for item in resources:
+        if item.name.casefold() == name.casefold():
+            if (
+                item.last_used_on is not None
+                and used_on < item.last_used_on
+                and not force
+            ):
+                raise ValueError(
+                    f"拒绝把上次使用日期倒退：已记录 {item.last_used_on.isoformat()}，"
+                    f"新日期 {used_on.isoformat()} 更早；确需修改请加 --force"
+                )
+            return
+    raise ValueError(f"找不到资源：{name}")
+
+
 def _do_touch(args: argparse.Namespace, config: str) -> int:
     today = _real_today()
     used_on = args.date or today
@@ -200,27 +224,24 @@ def _do_touch(args: argparse.Namespace, config: str) -> int:
         raise ValueError(
             f"补录日期不能晚于今天：{used_on.isoformat()} > {today.isoformat()}"
         )
+    # 配置内容与目标也在锁外先校验：配置损坏、资源不存在等失败操作
+    # 不创建锁文件；锁内重读并复检，防止预检与加锁之间被并发改动
+    _check_touch_target(
+        _load_required(config), args.name, used_on, args.force
+    )
     with config_lock(config):
         resources = _load_required(config)
+        _check_touch_target(resources, args.name, used_on, args.force)
         updated: list[Resource] = []
         found: Resource | None = None
         for item in resources:
             if item.name.casefold() == args.name.casefold():
-                if (
-                    item.last_used_on is not None
-                    and used_on < item.last_used_on
-                    and not args.force
-                ):
-                    raise ValueError(
-                        f"拒绝把上次使用日期倒退：已记录 {item.last_used_on.isoformat()}，"
-                        f"新日期 {used_on.isoformat()} 更早；确需修改请加 --force"
-                    )
                 data = item.to_dict()
                 data["last_used_on"] = used_on.isoformat()
                 item = Resource.from_dict(data)
                 found = item
             updated.append(item)
-        if found is None:
+        if found is None:  # pragma: no cover - 上面复检已保证存在
             raise ValueError(f"找不到资源：{args.name}")
         save_resources(config, updated)
     message = f"已记录真实使用：{found.name}（{used_on.isoformat()}）"

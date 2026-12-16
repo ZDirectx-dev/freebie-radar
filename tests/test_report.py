@@ -31,6 +31,21 @@ class TerminalReportTests(unittest.TestCase):
         )
         self.assertIn("原始分", terminal_report([item]))
 
+    def test_deadline_without_days_left_and_safe_url_shown(self):
+        from freebie_radar.core import Assessment
+
+        item = Assessment(
+            resource=Resource(name="R", url="https://example.com/x"),
+            score=10,
+            level="ok",
+            reasons=("x",),
+            next_deadline=date(2027, 1, 10),
+            days_left=None,
+            next_deadline_kind="expires",
+        )
+        self.assertEqual(deadline_text(item), "2027-01-10 到期")
+        self.assertIn("https://example.com/x", terminal_report([item]))
+
     def test_unsafe_url_hidden_even_if_constructed_directly(self):
         item = assess(Resource(name="X", url="javascript:alert(1)"), TODAY)
         out = terminal_report([item])
