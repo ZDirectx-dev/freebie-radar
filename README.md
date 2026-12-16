@@ -40,14 +40,17 @@ python3 -m freebie_radar -c examples/freebies.example.json scan --today 2026-12-
 🟡 留意  Example Storage [storage] · 1 TB  风险 40/100
    75 天后闲置删除（2027-03-01）；额度已用 82%
    最近期限：2027-03-01 闲置删除（75 天后）
+   备注：限时空间和永久空间最好分开记录
    https://example.com/storage
 🟢 正常  Example AI Credits [ai] · 5000 credits  风险 12/100
    46 天后到期（2027-01-31）
    最近期限：2027-01-31 到期（46 天后）
+   备注：积分过期前记得真实使用
    https://example.com/ai
 🟢 正常  Example Cloud [cloud] · 4 vCPU / 8 GB RAM  风险 12/100
    89 天后到期（2027-03-15）
    最近期限：2027-03-15 到期（89 天后）
+   备注：示例数据，请替换成自己的资源
    https://example.com/cloud
 ```
 
@@ -63,14 +66,18 @@ python3 -m freebie_radar -c examples/freebies.example.json scan --today 2026-12-
 | `touch` | 记录资源被真实使用过，闲置删除日随之顺延 |
 | `report` | 导出 Markdown（默认）或单文件 HTML 报告 |
 
-全局选项 `-c/--config`（配置文件，默认 `freebies.json`）和 `--today YYYY-MM-DD`（基准日，默认今天）**放在子命令之前或之后都可以**：
+全局选项 `-c/--config`（配置文件，默认 `freebies.json`）**放在子命令之前或之后都可以**；`--today YYYY-MM-DD`（基准日，默认今天）同样可放在只读子命令前后。查看版本用 `--version`：
+
+```bash
+freebie-radar --version
+```
 
 ```bash
 python3 -m freebie_radar -c my.json --today 2026-12-16 scan
 python3 -m freebie_radar scan -c my.json --today 2026-12-16   # 等价
 ```
 
-`--today` 适合复现历史报告、写确定性测试，以及让 CI 冒烟测试不随日期推移变红。
+`--today` **只适用于只读命令 `scan`/`list`/`report`**，适合复现历史报告、写确定性测试，以及让 CI 冒烟测试不随日期推移变红。写命令 `add`/`touch` 传 `--today` 会被拒绝（退出码 1），避免把模拟日期误写进配置；`touch` 不带 `--date` 时记录的是真实今天。
 
 ## 添加资源
 
@@ -88,7 +95,7 @@ python3 -m freebie_radar add "My Cloud" \
 
 `add` 的全部参数：`--category`、`--quota`、`--used-percent`（0–100）、`--expires-on`、`--idle-deadline`（固定闲置删除日）、`--idle-after-days`（连续多少天未使用即删）、`--last-used-on`、`--url`（仅 http/https）、`--notes`。日期均为 `YYYY-MM-DD`。
 
-注意：`add` 会读取现有配置、追加新资源后**整文件覆盖写回**（同目录临时文件 + `os.replace` 原子写，权限 0600）；名称与已有资源重名（不分大小写）会被拒绝。配置不存在时自动创建。
+注意：`add` 会读取现有配置、追加新资源后**整文件覆盖写回**（同目录临时文件 + `os.replace` 原子写，权限 0600）；名称与已有资源重名（不分大小写）会被拒绝。配置不存在时自动创建。`add`/`touch` 的读-改-写全程持有文件锁（Unix `flock`，锁文件为同目录 `<配置文件名>.lock`），并发运行不会丢更新；无 `flock` 的平台（如 Windows）降级为无锁，原子写仍保证文件不损坏。
 
 ## 记录真实使用
 
@@ -96,9 +103,11 @@ python3 -m freebie_radar add "My Cloud" \
 # 记录为今天使用过
 python3 -m freebie_radar touch "My Cloud"
 
-# 补录之前的真实使用日期（不能晚于基准日）
+# 补录之前的真实使用日期（不能晚于今天）
 python3 -m freebie_radar touch "My Cloud" --date 2026-12-14
 ```
+
+补录日期**早于已记录的上次使用日期会被拒绝**，防止闲置删除日被误提前；确需更正时加 `--force`。
 
 如果资源设置了 `idle_after_days`，`touch` 后闲置删除日会按「使用日期 + N 天」自动顺延，命令输出会显示新的删除日。
 
@@ -117,7 +126,7 @@ python3 -m freebie_radar report -o report.md
 python3 -m freebie_radar report --format html -o dashboard.html
 ```
 
-报告文件同样原子写、权限 0600。Markdown 表格内容会转义，HTML 只允许 http/https 链接，资源名里就算混进 `|` 或 `javascript:` 也不会注入报告。
+报告文件同样原子写、权限 0600。终端、Markdown、HTML 三种报告都会展示备注（`notes`，转义后显示）。Markdown 表格内容会转义，HTML 只允许 http/https 链接，资源名里就算混进 `|` 或 `javascript:` 也不会注入报告；URL 内嵌凭据（`user:pass@host`）、非法端口、双向控制符等也会被拒绝。
 
 ## 风险等级
 
@@ -130,7 +139,13 @@ python3 -m freebie_radar report --format html -o dashboard.html
 
 评分由三部分相加：最近期限（已过 +100、3 天内 +80、14 天内 +55、45 天内 +30、90 天内 +12）、额度使用（≥95% +45、≥80% +28、≥60% +12）、闲置天数（≥60 天 +25、≥30 天 +12；上次使用日期填成未来也会提示）。展示分截断到 100，超过时报告会同时显示原始分，排序按原始分进行。
 
-`scan` 在发现紧急资源时返回退出码 `2`，方便接入 cron、GitHub Actions 或自己的提醒脚本；参数或配置错误返回 `1`，并打印中文错误（不打印堆栈）。
+退出码语义唯一、互不撞车，方便接入 cron、GitHub Actions 或自己的提醒脚本：
+
+| 退出码 | 含义 |
+|---:|---|
+| `0` | 成功（含 `scan` 未发现紧急资源） |
+| `1` | 参数错误、配置错误或文件错误（打印中文错误，不打印堆栈） |
+| `2` | 仅 `scan`：发现紧急（critical）资源 |
 
 ## 配置格式
 
@@ -168,19 +183,19 @@ python3 -m freebie_radar report --format html -o dashboard.html
 | `url` | 字符串 | 控制台链接，仅允许 http/https |
 | `notes` | 字符串 | 备注 |
 
-校验是严格的：未知字段、类型错误、`used_percent` 超出 0–100、非法日期、非 http/https 链接都会报错，并指出是第几个资源的哪个字段。
+校验是严格的：未知字段、类型错误、`used_percent` 超出 0–100（含超大整数）、非法日期、日期组合溢出、非 http/https 或内嵌凭据的链接、JSON 重复键都会报错，并指出是第几个资源的哪个字段。
 
 ## 开发
 
 ```bash
 python3 -m pip install -e ".[dev]"
 
-# 测试（58 个用例，覆盖 CLI 五个命令、校验、阈值边界、转义与原子写）
+# 测试（83 个用例，覆盖 CLI 五个命令、校验、阈值边界、转义、原子写与文件锁）
 python3 -m unittest discover -s tests -v
 
-# 覆盖率（门槛 85%）
+# 覆盖率（门槛 95%，含分支覆盖）
 coverage run -m unittest discover -s tests
-coverage report --fail-under=85
+coverage report --fail-under=95
 
 # 静态检查
 ruff check .

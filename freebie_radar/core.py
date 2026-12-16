@@ -6,12 +6,18 @@ import math
 import os
 import re
 import tempfile
-from collections.abc import Iterable
+import unicodedata
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+
+try:  # Unix 文件锁；Windows 等无 fcntl 的平台降级为无锁（见 config_lock）
+    import fcntl
+except ImportError:  # pragma: no cover - 取决于平台
+    fcntl = None  # type: ignore[assignment]
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _MAX_IDLE_AFTER_DAYS = 36500  # 100 年，避免 timedelta 溢出
@@ -31,14 +37,27 @@ _SAFE_URL_SCHEMES = {"http", "https"}
 
 
 def is_safe_url(url: str) -> bool:
-    """只允许 http/https 且带主机名的 URL；含空白/控制字符的一律拒绝。"""
-    if not url or any(ch.isspace() or ord(ch) < 0x20 for ch in url):
+    """只允许 http/https 且带主机名的 URL。
+
+    拒绝：空白/控制字符（含 Cf 类双向控制符）、netloc 内嵌凭据
+    （user:pass@host）、非法端口、非法 IPv6 等 urlparse 异常。
+    """
+    if not url or any(
+        ch.isspace() or unicodedata.category(ch).startswith("C") for ch in url
+    ):
         return False
     try:
         parsed = urlparse(url)
+        # 访问 port/hostname 会对非法端口、非法 IPv6 抛 ValueError
+        _ = parsed.port
+        hostname = parsed.hostname
     except ValueError:
         return False
-    return parsed.scheme.lower() in _SAFE_URL_SCHEMES and bool(parsed.netloc)
+    if parsed.scheme.lower() not in _SAFE_URL_SCHEMES:
+        return False
+    if not parsed.netloc or not hostname:
+        return False
+    return "@" not in parsed.netloc and not parsed.username and not parsed.password
 
 
 @dataclass(frozen=True)
@@ -61,7 +80,15 @@ class Resource:
         if self.idle_deadline is not None:
             candidates.append(self.idle_deadline)
         if self.idle_after_days is not None and self.last_used_on is not None:
-            candidates.append(self.last_used_on + timedelta(days=self.idle_after_days))
+            try:
+                candidates.append(
+                    self.last_used_on + timedelta(days=self.idle_after_days)
+                )
+            except OverflowError:
+                raise ValueError(
+                    "字段 last_used_on 与 idle_after_days 组合超出日期范围："
+                    f"{self.last_used_on.isoformat()} + {self.idle_after_days} 天"
+                ) from None
         return min(candidates) if candidates else None
 
     @classmethod
@@ -105,9 +132,13 @@ class Resource:
                 raise fail(
                     f"字段 used_percent 必须是 0–100 的数字，实际是 {type(used).__name__}"
                 )
-            used = float(used)
-            if not math.isfinite(used) or not 0 <= used <= 100:
+            # 先做范围检查再转 float，避免超大整数（如 10**400）溢出
+            if isinstance(used, int):
+                if not 0 <= used <= 100:
+                    raise fail("字段 used_percent 必须在 0–100 之间")
+            elif not math.isfinite(used) or not 0 <= used <= 100:
                 raise fail(f"字段 used_percent 必须在 0–100 之间，实际是 {used:g}")
+            used = float(used)
 
         idle_after = data.get("idle_after_days")
         if idle_after is not None:
@@ -132,7 +163,7 @@ class Resource:
             except ValueError:
                 raise fail(f"字段 {key} 不是有效日期：{value!r}") from None
 
-        return cls(
+        resource = cls(
             name=name,
             category=category,
             quota=quota,
@@ -144,6 +175,11 @@ class Resource:
             url=url,
             notes=notes,
         )
+        try:  # 提前暴露 last_used_on + idle_after_days 的日期溢出
+            _ = resource.effective_idle_deadline
+        except ValueError as exc:
+            raise fail(str(exc)) from None
+        return resource
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -176,14 +212,29 @@ class Assessment:
             object.__setattr__(self, "raw_score", self.score)
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"配置文件 JSON 存在重复键：{key!r}")
+        result[key] = value
+    return result
+
+
 def load_resources(path: str | Path) -> list[Resource]:
-    raw = Path(path).read_bytes()
+    target = Path(path)
+    if target.is_dir():
+        raise ValueError(f"配置文件路径是目录，不是文件：{path}")
+    try:
+        raw = target.read_bytes()
+    except IsADirectoryError:
+        raise ValueError(f"配置文件路径是目录，不是文件：{path}") from None
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         raise ValueError(f"配置文件不是 UTF-8 文本：{path}") from None
     try:
-        data = json.loads(text)
+        data = json.loads(text, object_pairs_hook=_reject_duplicate_keys)
     except json.JSONDecodeError as exc:
         raise ValueError(
             f"配置文件不是有效 JSON（第 {exc.lineno} 行第 {exc.colno} 列）：{exc.msg}"
@@ -217,10 +268,20 @@ def load_resources(path: str | Path) -> list[Resource]:
 
 
 def atomic_write_text(path: str | Path, content: str, mode: int = 0o600) -> None:
-    """同目录临时文件 + fsync + os.replace 原子写，失败不截断原文件。"""
+    """同目录临时文件 + fsync + os.replace 原子写，失败不截断原文件。
+
+    OSError 的信息只提目标路径，不暴露内部临时文件名。
+    """
     target = Path(path)
     parent = target.parent if str(target.parent) else Path(".")
-    fd, tmp_name = tempfile.mkstemp(dir=parent, prefix=f".{target.name}.", suffix=".tmp")
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=parent, prefix=f".{target.name}.", suffix=".tmp"
+        )
+    except OSError as exc:
+        raise OSError(
+            exc.errno, f"无法写入文件：{target}（{exc.strerror or exc}）"
+        ) from None
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
@@ -228,6 +289,12 @@ def atomic_write_text(path: str | Path, content: str, mode: int = 0o600) -> None
             os.fsync(handle.fileno())
         os.chmod(tmp_name, mode)
         os.replace(tmp_name, target)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise OSError(
+            exc.errno, f"无法写入文件：{target}（{exc.strerror or exc}）"
+        ) from None
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
@@ -247,6 +314,33 @@ def save_resources(path: str | Path, resources: Iterable[Resource]) -> None:
     atomic_write_text(
         path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n", mode=0o600
     )
+
+
+@contextlib.contextmanager
+def config_lock(path: str | Path) -> Iterator[None]:
+    """配置文件读-改-写互斥锁，防止并发 add/touch 丢更新。
+
+    Unix 上用 fcntl.flock 锁住同目录的 ``<配置文件名>.lock``；
+    无 fcntl 的平台（如 Windows）降级为无锁，原子写仍保证文件不损坏，
+    但并发写可能丢更新。锁文件会保留在磁盘上（删除会引入竞态）。
+    """
+    target = Path(path)
+    if fcntl is None:
+        yield
+        return
+    lock_path = target.with_name(target.name + ".lock")
+    try:
+        handle = lock_path.open("a+", encoding="utf-8")
+    except OSError as exc:
+        raise OSError(
+            exc.errno, f"无法写入文件：{target}（{exc.strerror or exc}）"
+        ) from None
+    with handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def assess(resource: Resource, today: date | None = None) -> Assessment:

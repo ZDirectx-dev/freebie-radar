@@ -7,14 +7,19 @@ import stat
 import sys
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest import mock
 
+from freebie_radar import cli
 from freebie_radar.cli import main
 from freebie_radar.core import load_resources
 
 
-class CliTests(unittest.TestCase):
+class CliTestBase:
+    config: str
+    tmp: tempfile.TemporaryDirectory
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.config = str(Path(self.tmp.name) / "freebies.json")
@@ -34,6 +39,7 @@ class CliTests(unittest.TestCase):
              "--quota", "4 vCPU", "--expires-on", "2027-03-15", *extra]
         )
 
+class CliTests(CliTestBase, unittest.TestCase):
     def test_add_list_scan_report_touch_flow(self):
         code, out, _ = self.add_cloud("--idle-after-days", "14",
                                       "--last-used-on", "2026-12-10")
@@ -57,9 +63,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("最近期限：2026-12-24 闲置删除（8 天后）", out)
 
-        code, out, _ = self.run_cli(
-            ["-c", self.config, "touch", "my cloud", "--today", "2026-12-16"]
-        )
+        with mock.patch.object(cli, "_real_today", return_value=date(2026, 12, 16)):
+            code, out, _ = self.run_cli(["-c", self.config, "touch", "my cloud"])
         self.assertEqual(code, 0)
         self.assertIn("闲置删除日为 2026-12-30", out)
         self.assertEqual(
@@ -113,22 +118,22 @@ class CliTests(unittest.TestCase):
 
     def test_touch_backfill_date(self):
         self.add_cloud("--idle-after-days", "14", "--last-used-on", "2026-12-01")
-        code, out, _ = self.run_cli(
-            ["-c", self.config, "touch", "My Cloud",
-             "--date", "2026-12-14", "--today", "2026-12-16"]
-        )
+        with mock.patch.object(cli, "_real_today", return_value=date(2026, 12, 16)):
+            code, out, _ = self.run_cli(
+                ["-c", self.config, "touch", "My Cloud", "--date", "2026-12-14"]
+            )
         self.assertEqual(code, 0)
         self.assertIn("2026-12-14", out)
         self.assertIn("闲置删除日为 2026-12-28", out)
 
     def test_touch_future_date_rejected(self):
         self.add_cloud()
-        code, _, err = self.run_cli(
-            ["-c", self.config, "touch", "My Cloud",
-             "--date", "2027-01-01", "--today", "2026-12-16"]
-        )
+        with mock.patch.object(cli, "_real_today", return_value=date(2026, 12, 16)):
+            code, _, err = self.run_cli(
+                ["-c", self.config, "touch", "My Cloud", "--date", "2027-01-01"]
+            )
         self.assertEqual(code, 1)
-        self.assertIn("不能晚于基准日", err)
+        self.assertIn("不能晚于今天", err)
         self.assertNotIn("Traceback", err)
 
     def test_touch_unknown_resource(self):
@@ -208,6 +213,165 @@ class CliTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 0)
         self.assertIn("freebie-radar", out.getvalue())
 
+
+
+class ExitCodeAndTodaySemanticsTests(CliTestBase, unittest.TestCase):
+    def run_cli_exit(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = main(argv)
+            except SystemExit as exc:
+                code = exc.code
+        return code, out.getvalue(), err.getvalue()
+
+    def test_argparse_errors_exit_1_chinese(self):
+        cases = [
+            ["-c", self.config, "add", "X", "--used-percent", "abc"],
+            ["-c", self.config, "add", "X", "--idle-after-days", "abc"],
+            ["scan", "--bogus"],
+            [],
+            ["-c", self.config, "report", "--format", "yaml"],
+            ["-c"],
+            ["scan", "--today", "2026-13-01"],
+        ]
+        for argv in cases:
+            with self.subTest(argv=argv):
+                code, _, err = self.run_cli_exit(argv)
+                self.assertEqual(code, 1)
+                self.assertIn("错误：", err)
+                self.assertNotIn("Traceback", err)
+                self.assertNotIn("invalid", err)
+                self.assertNotIn("unrecognized", err)
+                self.assertNotIn("required", err)
+
+    def test_today_rejected_for_write_commands(self):
+        self.add_cloud()
+        for argv in (
+            ["-c", self.config, "touch", "My Cloud", "--today", "2020-01-01"],
+            ["--today", "2020-01-01", "-c", self.config, "add", "Other"],
+            ["-c", self.config, "add", "Other", "--today", "2020-01-01"],
+        ):
+            with self.subTest(argv=argv):
+                code, _, err = self.run_cli(argv)
+                self.assertEqual(code, 1)
+                self.assertIn("--today 只适用于只读命令", err)
+        # 未落盘副作用
+        self.assertIsNone(load_resources(self.config)[0].last_used_on)
+        self.assertEqual(len(load_resources(self.config)), 1)
+
+    def test_touch_uses_real_today_without_date(self):
+        self.add_cloud("--idle-after-days", "14", "--last-used-on", "2026-12-10")
+        with mock.patch.object(cli, "_real_today", return_value=date(2026, 12, 16)):
+            code, out, _ = self.run_cli(["-c", self.config, "touch", "My Cloud"])
+        self.assertEqual(code, 0)
+        self.assertIn("2026-12-16", out)
+        self.assertEqual(
+            load_resources(self.config)[0].last_used_on, date(2026, 12, 16)
+        )
+
+    def test_touch_backwards_rejected_unless_force(self):
+        self.add_cloud("--idle-after-days", "14", "--last-used-on", "2026-12-10")
+        with mock.patch.object(cli, "_real_today", return_value=date(2026, 12, 16)):
+            code, _, err = self.run_cli(
+                ["-c", self.config, "touch", "My Cloud", "--date", "2026-01-01"]
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("倒退", err)
+            self.assertIn("--force", err)
+            self.assertEqual(
+                load_resources(self.config)[0].last_used_on, date(2026, 12, 10)
+            )
+            code, out, _ = self.run_cli(
+                ["-c", self.config, "touch", "My Cloud",
+                 "--date", "2026-01-01", "--force"]
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(
+                load_resources(self.config)[0].last_used_on, date(2026, 1, 1)
+            )
+
+    def test_overflow_config_no_traceback(self):
+        Path(self.config).write_text(
+            '{"resources": [{"name": "A", "used_percent": 1' + "0" * 400 + "}]}",
+            encoding="utf-8",
+        )
+        code, _, err = self.run_cli(["-c", self.config, "scan"])
+        self.assertEqual(code, 1)
+        self.assertIn("used_percent", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_idle_overflow_config_no_traceback_all_read_commands(self):
+        Path(self.config).write_text(
+            json.dumps({"resources": [{
+                "name": "A", "last_used_on": "9999-12-31", "idle_after_days": 1,
+            }]}),
+            encoding="utf-8",
+        )
+        for command in ("scan", "list", "report"):
+            with self.subTest(command=command):
+                code, _, err = self.run_cli(["-c", self.config, command])
+                self.assertEqual(code, 1)
+                self.assertNotIn("Traceback", err)
+
+    def test_config_is_directory_and_non_utf8(self):
+        code, _, err = self.run_cli(["-c", self.tmp.name, "scan"])
+        self.assertEqual(code, 1)
+        self.assertIn("目录", err)
+        self.assertNotIn("Is a directory", err)
+        Path(self.config).write_bytes(b"\xff\xfe")
+        code, _, err = self.run_cli(["-c", self.config, "scan"])
+        self.assertEqual(code, 1)
+        self.assertIn("UTF-8", err)
+
+    def test_report_output_missing_dir_names_target(self):
+        self.add_cloud()
+        target = str(Path(self.tmp.name) / "nope" / "r.html")
+        code, _, err = self.run_cli(
+            ["-c", self.config, "report", "--format", "html", "-o", target]
+        )
+        self.assertEqual(code, 1)
+        self.assertIn(target, err)
+        self.assertNotIn(".tmp", err)
+
+    def test_list_empty_quota_no_double_space(self):
+        self.run_cli(["-c", self.config, "add", "Bare"])
+        code, out, _ = self.run_cli(["-c", self.config, "list"])
+        self.assertEqual(code, 0)
+        self.assertIn("- Bare [other]", out)
+        self.assertNotIn("  ", out.strip())
+
+    def test_concurrent_adds_do_not_lose_updates(self):
+        import threading
+
+        codes = []
+
+        def add_one(index):
+            code, _, _ = self.run_cli(
+                ["-c", self.config, "add", f"R{index}"]
+            )
+            codes.append(code)
+
+        threads = [threading.Thread(target=add_one, args=(i,)) for i in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertEqual(codes, [0] * 8)
+        self.assertEqual(len(load_resources(self.config)), 8)
+
+    def test_version_fallback_when_not_installed(self):
+        import importlib
+        from importlib.metadata import PackageNotFoundError
+
+        import freebie_radar
+
+        with mock.patch(
+            "importlib.metadata.version", side_effect=PackageNotFoundError
+        ):
+            reloaded = importlib.reload(freebie_radar)
+            self.assertEqual(reloaded.__version__, "0.2.1")
+        importlib.reload(freebie_radar)
 
 if __name__ == "__main__":
     unittest.main()

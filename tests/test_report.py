@@ -55,9 +55,9 @@ class MarkdownReportTests(unittest.TestCase):
         self.assertIn("x\\|y", out)
         # 合法链接保留，括号已编码
         self.assertIn("(<https://example.com/a_%28b%29>)", out)
-        # 表格行仍只有 8 个未转义竖线（7 列）
+        # 表格行仍只有 9 个未转义竖线（8 列，含备注列）
         row = [ln for ln in out.splitlines() if "evil" in ln][0]
-        self.assertEqual(row.replace("\\|", "").count("|"), 8)
+        self.assertEqual(row.replace("\\|", "").count("|"), 9)
 
     def test_newline_and_html_in_name_neutralized(self):
         item = assess(Resource(name="a\nb<script>alert(1)</script>"), TODAY)
@@ -119,6 +119,32 @@ class DeadlineTextTests(unittest.TestCase):
         self.assertIn("Risky", markdown_report(assessed, TODAY))
         self.assertIn("Freebie Radar", html_report(assessed, TODAY))
 
+
+
+class NotesAndUrlHardeningReportTests(unittest.TestCase):
+    def test_notes_shown_in_all_reports_escaped(self):
+        item = assessed_one(notes="小心|注入<script>alert(1)</script>")
+        terminal = terminal_report([item])
+        self.assertIn("备注：小心|注入<script>alert(1)</script>", terminal)
+        markdown = markdown_report([item], TODAY)
+        self.assertIn("备注", markdown)
+        self.assertIn(r"小心\|注入&lt;script&gt;", markdown)
+        self.assertNotIn("<script>", markdown)
+        html_out = html_report([item], TODAY)
+        self.assertIn("备注：小心|注入&lt;script&gt;", html_out)
+        self.assertNotIn("<script>", html_out)
+
+    def test_credential_and_bad_port_urls_blocked_in_reports(self):
+        for url in (
+            "https://user:pass@example.com/",
+            "http://[::1]:abc/x",
+            "https://exa\u202emple.com",
+        ):
+            with self.subTest(url=url):
+                item = assess(Resource(name="X", url=url), TODAY)
+                self.assertNotIn(url, terminal_report([item]))
+                self.assertNotIn(url, markdown_report([item], TODAY))
+                self.assertNotIn("<a href", html_report([item], TODAY))
 
 if __name__ == "__main__":
     unittest.main()

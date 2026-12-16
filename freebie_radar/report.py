@@ -56,6 +56,8 @@ def terminal_report(items: list[Assessment]) -> str:
         deadline = deadline_text(item)
         if deadline:
             lines.append(f"   最近期限：{deadline}")
+        if resource.notes:
+            lines.append(f"   备注：{resource.notes}")
         if resource.url:
             if is_safe_url(resource.url):
                 lines.append(f"   {resource.url}")
@@ -95,8 +97,8 @@ def markdown_report(items: list[Assessment], today: date | None = None) -> str:
     if not items:
         return "\n".join(lines + ["暂无资源。", ""])
     lines += [
-        "| 状态 | 资源 | 分类 | 额度 | 最近期限 | 风险 | 原因 |",
-        "|---|---|---|---|---|---:|---|",
+        "| 状态 | 资源 | 分类 | 额度 | 最近期限 | 风险 | 原因 | 备注 |",
+        "|---|---|---|---|---|---:|---|---|",
     ]
     for item in items:
         r = item.resource
@@ -107,7 +109,8 @@ def markdown_report(items: list[Assessment], today: date | None = None) -> str:
         lines.append(
             f"| {_level_label(item.level)} | {name} | {_md_escape(r.category)} | "
             f"{_md_escape(r.quota) or '-'} | {_md_escape(deadline) or '-'} | "
-            f"{_score_text(item)} | {_md_escape('；'.join(item.reasons))} |"
+            f"{_score_text(item)} | {_md_escape('；'.join(item.reasons))} | "
+            f"{_md_escape(r.notes) or '-'} |"
         )
     return "\n".join(lines) + "\n"
 
@@ -126,6 +129,9 @@ def html_report(items: list[Assessment], today: date | None = None) -> str:
             if deadline
             else ""
         )
+        notes_html = (
+            f'<p class="notes">备注：{html.escape(r.notes)}</p>' if r.notes else ""
+        )
         cards.append(
             f"""<article class="card {html.escape(item.level, quote=True)}">
   <div class="top"><h2>{title}</h2><span>{html.escape(_level_label(item.level))}</span></div>
@@ -133,6 +139,7 @@ def html_report(items: list[Assessment], today: date | None = None) -> str:
   <div class="bar"><i style="width:{item.score}%"></i></div>
   <p>{html.escape('；'.join(item.reasons))}</p>
   {deadline_html}
+  {notes_html}
   <p class="score">风险 {_score_text(item)}</p>
 </article>"""
         )

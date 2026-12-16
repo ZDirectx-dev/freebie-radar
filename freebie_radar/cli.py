@@ -11,6 +11,7 @@ from .core import (
     Resource,
     assess_all,
     atomic_write_text,
+    config_lock,
     load_resources,
     save_resources,
 )
@@ -18,6 +19,47 @@ from .report import deadline_text, html_report, markdown_report, terminal_report
 
 DEFAULT_CONFIG = "freebies.json"
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _real_today() -> date:
+    """真实今天；独立函数便于测试打桩。"""
+    return date.today()
+
+
+def _translate_argparse_error(message: str) -> str:
+    """把 argparse 的英文报错翻成中文（覆盖常见情形，其余保留原文）。"""
+    patterns = [
+        (r"^the following arguments are required: (.+)$", r"缺少必填参数：\1"),
+        (r"^unrecognized arguments: (.+)$", r"无法识别的参数：\1"),
+        (
+            r"^argument (.+): invalid float value: (.+)$",
+            r"参数 \1 的值不是有效数字：\2",
+        ),
+        (
+            r"^argument (.+): invalid int value: (.+)$",
+            r"参数 \1 的值不是有效整数：\2",
+        ),
+        (
+            r"^argument (.+): invalid choice: (.+) \(choose from (.+)\)$",
+            r"参数 \1 的值无效：\2（可选：\3）",
+        ),
+        (r"^argument (.+): expected one argument$", r"参数 \1 缺少取值"),
+        (r"^argument (.+): (.+)$", r"参数 \1：\2"),
+    ]
+    for pattern, replacement in patterns:
+        translated, count = re.subn(pattern, replacement, message)
+        if count:
+            return translated
+    return message
+
+
+class ChineseArgumentParser(argparse.ArgumentParser):
+    """参数错误统一中文报错并退出 1；退出码 2 只表示 scan 有紧急资源。"""
+
+    def error(self, message: str) -> None:  # type: ignore[override]
+        self.print_usage(sys.stderr)
+        print(f"错误：{_translate_argparse_error(message)}", file=sys.stderr)
+        raise SystemExit(1)
 
 
 def _parse_date_arg(value: str) -> date:
@@ -42,19 +84,22 @@ def _add_global_options(parser: argparse.ArgumentParser) -> None:
         type=_parse_date_arg,
         default=argparse.SUPPRESS,
         metavar="YYYY-MM-DD",
-        help="以指定日期为基准日（默认今天；可放在子命令前后）",
+        help="只读命令（scan/list/report）的基准日，默认今天；"
+        "写命令 add/touch 不接受此选项",
     )
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = ChineseArgumentParser(
         prog="freebie-radar", description="追踪免费云、存储与 AI 额度的到期和闲置风险"
     )
     parser.add_argument(
         "--version", action="version", version=f"freebie-radar {__version__}"
     )
     _add_global_options(parser)
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(
+        dest="command", required=True, parser_class=ChineseArgumentParser
+    )
 
     scan = sub.add_parser("scan", help="扫描并按风险排序（有紧急资源时退出码 2）")
     _add_global_options(scan)
@@ -88,7 +133,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--date",
         type=_parse_date_arg,
         metavar="YYYY-MM-DD",
-        help="补录真实使用日期（不能晚于基准日）",
+        help="补录真实使用日期（不能晚于今天；早于已记录日期需加 --force）",
+    )
+    touch.add_argument(
+        "--force",
+        action="store_true",
+        help="允许把上次使用日期改到更早（默认拒绝，避免闲置删除日被误提前）",
     )
 
     report = sub.add_parser("report", help="导出 Markdown 或 HTML 报告")
@@ -110,91 +160,127 @@ def _load_required(path: str) -> list[Resource]:
     return load_resources(path)
 
 
+def _do_add(args: argparse.Namespace, config: str) -> int:
+    with config_lock(config):
+        resources = _load_or_empty(config)
+        item = Resource.from_dict(
+            {
+                "name": args.name,
+                "category": args.category,
+                "quota": args.quota,
+                "used_percent": args.used_percent,
+                "expires_on": args.expires_on,
+                "idle_deadline": args.idle_deadline,
+                "idle_after_days": args.idle_after_days,
+                "last_used_on": args.last_used_on,
+                "url": args.url,
+                "notes": args.notes,
+            }
+        )
+        if any(r.name.casefold() == item.name.casefold() for r in resources):
+            raise ValueError(f"资源已存在：{item.name}")
+        resources.append(item)
+        save_resources(config, resources)
+    print(f"已加入雷达：{item.name}")
+    return 0
+
+
+def _do_touch(args: argparse.Namespace, config: str) -> int:
+    today = _real_today()
+    used_on = args.date or today
+    if used_on > today:
+        raise ValueError(
+            f"补录日期不能晚于今天：{used_on.isoformat()} > {today.isoformat()}"
+        )
+    with config_lock(config):
+        resources = _load_required(config)
+        updated: list[Resource] = []
+        found: Resource | None = None
+        for item in resources:
+            if item.name.casefold() == args.name.casefold():
+                if (
+                    item.last_used_on is not None
+                    and used_on < item.last_used_on
+                    and not args.force
+                ):
+                    raise ValueError(
+                        f"拒绝把上次使用日期倒退：已记录 {item.last_used_on.isoformat()}，"
+                        f"新日期 {used_on.isoformat()} 更早；确需修改请加 --force"
+                    )
+                data = item.to_dict()
+                data["last_used_on"] = used_on.isoformat()
+                item = Resource.from_dict(data)
+                found = item
+            updated.append(item)
+        if found is None:
+            raise ValueError(f"找不到资源：{args.name}")
+        save_resources(config, updated)
+    message = f"已记录真实使用：{found.name}（{used_on.isoformat()}）"
+    idle_deadline = found.effective_idle_deadline
+    if idle_deadline is not None:
+        message += f"；闲置删除日为 {idle_deadline.isoformat()}"
+    print(message)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     config: str = getattr(args, "config", DEFAULT_CONFIG)
-    today: date = getattr(args, "today", None) or date.today()
+    baseline: date | None = getattr(args, "today", None)
     try:
-        if args.command == "add":
-            resources = _load_or_empty(config)
-            item = Resource.from_dict(
-                {
-                    "name": args.name,
-                    "category": args.category,
-                    "quota": args.quota,
-                    "used_percent": args.used_percent,
-                    "expires_on": args.expires_on,
-                    "idle_deadline": args.idle_deadline,
-                    "idle_after_days": args.idle_after_days,
-                    "last_used_on": args.last_used_on,
-                    "url": args.url,
-                    "notes": args.notes,
-                }
-            )
-            if any(r.name.casefold() == item.name.casefold() for r in resources):
-                raise ValueError(f"资源已存在：{item.name}")
-            resources.append(item)
-            save_resources(config, resources)
-            print(f"已加入雷达：{item.name}")
-            return 0
+        if args.command in ("add", "touch"):
+            if baseline is not None:
+                raise ValueError(
+                    "--today 只适用于只读命令 scan/list/report，"
+                    f"{args.command} 是写操作，不接受 --today"
+                )
+            if args.command == "add":
+                return _do_add(args, config)
+            return _do_touch(args, config)
 
+        today = baseline or _real_today()
         resources = _load_required(config)
         if args.command == "list":
             if not resources:
                 print("雷达里还没有资源。先用 add 命令加一个吧。")
             for item in resources:
                 deadline = deadline_text(assess_all([item], today)[0])
-                suffix = f" · 最近期限 {deadline}" if deadline else ""
-                print(f"- {item.name} [{item.category}] {item.quota}{suffix}".rstrip())
-            return 0
-        if args.command == "touch":
-            used_on = args.date or today
-            if used_on > today:
-                raise ValueError(
-                    f"补录日期不能晚于基准日：{used_on.isoformat()} > {today.isoformat()}"
-                )
-            updated: list[Resource] = []
-            found: Resource | None = None
-            for item in resources:
-                if item.name.casefold() == args.name.casefold():
-                    data = item.to_dict()
-                    data["last_used_on"] = used_on.isoformat()
-                    item = Resource.from_dict(data)
-                    found = item
-                updated.append(item)
-            if found is None:
-                raise ValueError(f"找不到资源：{args.name}")
-            save_resources(config, updated)
-            message = f"已记录真实使用：{found.name}（{used_on.isoformat()}）"
-            idle_deadline = found.effective_idle_deadline
-            if idle_deadline is not None:
-                message += f"；闲置删除日为 {idle_deadline.isoformat()}"
-            print(message)
+                parts = [f"- {item.name} [{item.category}]"]
+                if item.quota:
+                    parts.append(item.quota)
+                if deadline:
+                    parts.append(f"最近期限 {deadline}")
+                print(" · ".join(parts))
             return 0
 
         assessed = assess_all(resources, today)
         if args.command == "scan":
             print(terminal_report(assessed))
             return 2 if any(item.level == "critical" for item in assessed) else 0
-        if args.command == "report":
-            content = (
-                html_report(assessed, today)
-                if args.format == "html"
-                else markdown_report(assessed, today)
-            )
-            if args.output:
-                atomic_write_text(args.output, content, mode=0o600)
-                print(f"报告已写入：{args.output}")
-            else:
-                print(content, end="" if content.endswith("\n") else "\n")
-            return 0
+        # report
+        content = (
+            html_report(assessed, today)
+            if args.format == "html"
+            else markdown_report(assessed, today)
+        )
+        if args.output:
+            atomic_write_text(args.output, content, mode=0o600)
+            print(f"报告已写入：{args.output}")
+        else:
+            print(content, end="" if content.endswith("\n") else "\n")
+        return 0
     except FileNotFoundError as exc:
-        print(f"错误：找不到文件：{exc.filename or config}", file=sys.stderr)
+        if exc.filename:
+            print(f"错误：找不到文件：{exc.filename}", file=sys.stderr)
+        else:  # 原子写等已带目标路径的中文信息
+            print(f"错误：{exc}", file=sys.stderr)
+        return 1
+    except OverflowError:
+        print("错误：数值或日期超出可处理范围，请检查配置", file=sys.stderr)
         return 1
     except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 1
-    return 0
 
 
 if __name__ == "__main__":

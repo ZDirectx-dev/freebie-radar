@@ -261,5 +261,146 @@ class AssessTests(unittest.TestCase):
         self.assertIsNone(result.next_deadline)
 
 
+
+class OverflowAndUrlHardeningTests(unittest.TestCase):
+    def test_huge_int_used_percent_no_overflow(self):
+        with self.assertRaisesRegex(ValueError, "used_percent"):
+            make(used_percent=10**400)
+        with self.assertRaisesRegex(ValueError, "used_percent"):
+            make(used_percent=-(10**400))
+
+    def test_huge_int_in_config_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "c.json"
+            path.write_text(
+                '{"resources": [{"name": "A", "used_percent": 1' + "0" * 400 + "}]}",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "used_percent"):
+                load_resources(path)
+
+    def test_idle_deadline_date_overflow(self):
+        with self.assertRaisesRegex(ValueError, "超出日期范围"):
+            make(last_used_on="9999-12-31", idle_after_days=1)
+        direct = Resource(
+            name="X", last_used_on=date(9999, 12, 31), idle_after_days=1
+        )
+        with self.assertRaisesRegex(ValueError, "超出日期范围"):
+            _ = direct.effective_idle_deadline
+        with self.assertRaises(ValueError):
+            assess(direct, TODAY)
+
+    def test_url_embedded_credentials_rejected(self):
+        for bad in (
+            "https://user:pass@example.com/",
+            "https://user@example.com/",
+            "http://[::1]:abc/x",
+            "https://example.com:99999/x",
+            "https://exa\u202emple.com",
+            "https://example.com/\u200bx",
+            "http://[::1/x",
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(is_safe_url(bad))
+                with self.assertRaises(ValueError):
+                    make(url=bad)
+        self.assertTrue(is_safe_url("https://example.com:8443/x?y=1"))
+        self.assertTrue(is_safe_url("http://[::1]:8080/x"))
+
+
+class LoadHardeningTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "freebies.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_duplicate_json_keys_rejected(self):
+        self.path.write_text(
+            '{"resources": [{"name": "A", "name": "B"}]}', encoding="utf-8"
+        )
+        with self.assertRaisesRegex(ValueError, "重复键"):
+            load_resources(self.path)
+        self.path.write_text(
+            '{"resources": [], "resources": []}', encoding="utf-8"
+        )
+        with self.assertRaisesRegex(ValueError, "重复键"):
+            load_resources(self.path)
+
+    def test_config_path_is_directory_chinese_error(self):
+        with self.assertRaisesRegex(ValueError, "目录"):
+            load_resources(self.tmp.name)
+
+    def test_non_utf8_config_chinese_error(self):
+        self.path.write_bytes(b"\xff\xfe{bad")
+        with self.assertRaisesRegex(ValueError, "UTF-8"):
+            load_resources(self.path)
+
+    def test_atomic_write_replace_failure_cleans_temp_and_names_target(self):
+        from unittest import mock
+
+        target = Path(self.tmp.name) / "out.html"
+        target.write_text("original", encoding="utf-8")
+        with mock.patch(
+            "freebie_radar.core.os.replace", side_effect=OSError(13, "denied")
+        ), self.assertRaises(OSError) as ctx:
+            atomic_write_text(target, "new")
+        message = str(ctx.exception)
+        self.assertIn(str(target), message)
+        self.assertNotIn(".tmp", message)
+        self.assertEqual(target.read_text(encoding="utf-8"), "original")
+        leftovers = [p.name for p in Path(self.tmp.name).iterdir() if p != target]
+        self.assertEqual(leftovers, [])
+
+    def test_atomic_write_missing_dir_names_target(self):
+        target = Path(self.tmp.name) / "nope" / "r.html"
+        with self.assertRaises(OSError) as ctx:
+            atomic_write_text(target, "new")
+        self.assertIn(str(target), str(ctx.exception))
+        self.assertNotIn(".tmp", str(ctx.exception))
+
+
+class ConfigLockTests(unittest.TestCase):
+    def test_lock_blocks_second_holder_until_released(self):
+        import threading
+
+        from freebie_radar.core import config_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            entered = threading.Event()
+
+            def contender():
+                with config_lock(config):
+                    entered.set()
+
+            with config_lock(config):
+                thread = threading.Thread(target=contender)
+                thread.start()
+                self.assertFalse(entered.wait(0.3))
+            thread.join(timeout=5)
+            self.assertTrue(entered.is_set())
+
+    def test_lock_degrades_without_fcntl(self):
+        from unittest import mock
+
+        from freebie_radar import core
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "freebies.json"
+            with mock.patch.object(core, "fcntl", None), core.config_lock(config):
+                pass
+            self.assertFalse((Path(tmp) / "freebies.json.lock").exists())
+
+    def test_lock_missing_dir_names_config(self):
+        from freebie_radar.core import config_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "nope" / "freebies.json"
+            with self.assertRaises(OSError) as ctx, config_lock(config):
+                pass
+            self.assertIn(str(config), str(ctx.exception))
+
 if __name__ == "__main__":
     unittest.main()
