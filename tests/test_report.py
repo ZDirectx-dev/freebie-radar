@@ -1,10 +1,12 @@
+import json
 import unittest
 from datetime import date
 
-from freebie_radar.core import Resource, assess, assess_all
+from freebie_radar.core import Resource, assess, assess_all, level_summary
 from freebie_radar.report import (
     deadline_text,
     html_report,
+    json_report,
     markdown_report,
     terminal_report,
 )
@@ -70,9 +72,9 @@ class MarkdownReportTests(unittest.TestCase):
         self.assertIn("x\\|y", out)
         # 合法链接保留，括号已编码
         self.assertIn("(<https://example.com/a_%28b%29>)", out)
-        # 表格行仍只有 9 个未转义竖线（8 列，含备注列）
+        # 表格行仍只有 10 个未转义竖线（9 列，含备注列）
         row = [ln for ln in out.splitlines() if "evil" in ln][0]
-        self.assertEqual(row.replace("\\|", "").count("|"), 9)
+        self.assertEqual(row.replace("\\|", "").count("|"), 10)
 
     def test_newline_and_html_in_name_neutralized(self):
         item = assess(Resource(name="a\nb<script>alert(1)</script>"), TODAY)
@@ -219,6 +221,122 @@ class ControlCharacterHardeningTests(unittest.TestCase):
         ):
             self.assertIn("\\n伪造行", out)
             self.assertNotIn("\u202e", out)
+
+
+class JsonReportTests(unittest.TestCase):
+    def _payload(self, resources, today=date(2026, 12, 19)):
+        items = assess_all(resources, today)
+        return json.loads(json_report(items, today, level_summary(items)))
+
+    def test_structure_and_fields(self):
+        payload = self._payload([
+            Resource(name="Storage", category="storage", quota="1 TB",
+                     used_percent=82, idle_deadline=date(2027, 3, 2),
+                     idle_after_days=90, last_used_on=date(2026, 12, 1),
+                     url="https://example.com/storage", notes="备注")
+        ])
+        self.assertEqual(payload["schema_version"], 1)
+        self.assertEqual(payload["generated_on"], "2026-12-19")
+        self.assertEqual(payload["summary"],
+                         {"total": 1, "critical": 0, "warning": 0,
+                          "watch": 1, "ok": 0})
+        (item,) = payload["resources"]
+        self.assertEqual(item["name"], "Storage")
+        self.assertEqual(item["category"], "storage")
+        self.assertEqual(item["quota"], "1 TB")
+        self.assertEqual(item["used_percent"], 82.0)
+        self.assertEqual(item["score"], 40)
+        self.assertEqual(item["raw_score"], 40)
+        self.assertEqual(item["level"], "watch")
+        self.assertTrue(item["reasons"])
+        self.assertEqual(item["next_deadline"],
+                         {"date": "2027-03-01", "kind": "idle", "days_left": 72})
+        self.assertEqual(item["idle_deadline"], "2027-03-01")
+        self.assertIsNone(item["expires_on"])
+        self.assertEqual(item["last_used_on"], "2026-12-01")
+        self.assertEqual(item["url"], "https://example.com/storage")
+        self.assertEqual(item["notes"], "备注")
+
+    def test_no_deadline_is_null(self):
+        payload = self._payload([Resource(name="Plain")])
+        self.assertIsNone(payload["resources"][0]["next_deadline"])
+        self.assertIsNone(payload["resources"][0]["idle_deadline"])
+
+    def test_expired_days_left_negative(self):
+        payload = self._payload(
+            [Resource(name="Old", expires_on=date(2026, 12, 16))])
+        deadline = payload["resources"][0]["next_deadline"]
+        self.assertEqual(deadline, {"date": "2026-12-16",
+                                    "kind": "expires", "days_left": -3})
+        self.assertEqual(payload["resources"][0]["expires_on"], "2026-12-16")
+
+    def test_empty_resources(self):
+        payload = self._payload([])
+        self.assertEqual(payload["resources"], [])
+        self.assertEqual(payload["summary"]["total"], 0)
+
+    def test_lone_surrogate_round_trip_and_encodable(self):
+        name = "bad\ud800name"
+        items = assess_all([Resource(name=name)], date(2026, 12, 19))
+        text = json_report(items, date(2026, 12, 19), level_summary(items))
+        text.encode("utf-8")  # 输出必须能写到 UTF-8 stdout
+        self.assertEqual(json.loads(text)["resources"][0]["name"], name)
+
+    def test_raw_score_above_capped_score_and_reasons(self):
+        # 已过期 100 + 额度 45 = 原始分 145，展示分截断 100
+        payload = self._payload([Resource(
+            name="Dead", expires_on=date(2026, 12, 1), used_percent=99)])
+        item = payload["resources"][0]
+        self.assertEqual(item["score"], 100)
+        self.assertEqual(item["raw_score"], 145)
+        self.assertTrue(any("已到期" in r for r in item["reasons"]))
+        self.assertTrue(any("99%" in r for r in item["reasons"]))
+
+    def test_used_percent_always_float(self):
+        payload = self._payload([Resource(name="R", used_percent=82)])
+        self.assertIsInstance(payload["resources"][0]["used_percent"], float)
+
+    def test_special_chars_round_trip(self):
+        name = '引"号\n换行\x1b[31m'
+        payload = self._payload([Resource(name=name, notes="a\tb")])
+        self.assertEqual(payload["resources"][0]["name"], name)
+        self.assertEqual(payload["resources"][0]["notes"], "a\tb")
+
+
+class ResetReportTests(unittest.TestCase):
+    def item(self, **kw):
+        data = {"name": "AI", "used_percent": 20,
+                "reset_every_days": 30, "reset_anchor_on": "2026-11-24", **kw}
+        return assess(Resource.from_dict(data), date(2026, 12, 19))
+
+    def test_terminal_shows_reset(self):
+        out = terminal_report([self.item()])
+        self.assertIn("下次重置：2026-12-24（5 天后，每 30 天）", out)
+
+    def test_terminal_no_reset_no_line(self):
+        out = terminal_report([assess(Resource(name="P"), TODAY)])
+        self.assertNotIn("下次重置", out)
+
+    def test_markdown_column(self):
+        out = markdown_report([self.item()], date(2026, 12, 19))
+        self.assertIn("下次重置", out)
+        self.assertIn("2026-12-24（5 天后）", out)
+        plain = markdown_report([assess(Resource(name="P"), TODAY)], TODAY)
+        self.assertIn("| - |", plain)
+
+    def test_html_shows_reset(self):
+        out = html_report([self.item()], date(2026, 12, 19))
+        self.assertIn("下次重置：2026-12-24（5 天后，每 30 天）", out)
+
+    def test_json_next_reset(self):
+        items = [self.item(), assess(Resource(name="P"), date(2026, 12, 19))]
+        payload = json.loads(json_report(
+            items, date(2026, 12, 19), level_summary(items)))
+        by_name = {r["name"]: r for r in payload["resources"]}
+        self.assertEqual(by_name["AI"]["next_reset"],
+                         {"date": "2026-12-24", "days_left": 5,
+                          "every_days": 30})
+        self.assertIsNone(by_name["P"]["next_reset"])
 
 
 if __name__ == "__main__":

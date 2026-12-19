@@ -31,6 +31,8 @@ _KNOWN_FIELDS = {
     "idle_deadline",
     "idle_after_days",
     "last_used_on",
+    "reset_every_days",
+    "reset_anchor_on",
     "url",
     "notes",
 }
@@ -95,6 +97,8 @@ class Resource:
     idle_deadline: date | None = None
     idle_after_days: int | None = None
     last_used_on: date | None = None
+    reset_every_days: int | None = None
+    reset_anchor_on: date | None = None
     url: str = ""
     notes: str = ""
 
@@ -115,6 +119,25 @@ class Resource:
                     f"{self.last_used_on.isoformat()} + {self.idle_after_days} 天"
                 ) from None
         return min(candidates) if candidates else None
+
+    def next_reset_on(self, today: date) -> date | None:
+        """下次重置日：锚点在未来即锚点本身；否则锚点后第一个周期边界。
+
+        重置日当天视为刚刷新，下次重置是一个周期后（days_left 不为 0）。
+        """
+        if self.reset_every_days is None or self.reset_anchor_on is None:
+            return None
+        anchor = self.reset_anchor_on
+        if anchor > today:
+            return anchor
+        cycles = (today - anchor).days // self.reset_every_days + 1
+        try:
+            return anchor + timedelta(days=cycles * self.reset_every_days)
+        except OverflowError:
+            raise ValueError(
+                "字段 reset_anchor_on 与 reset_every_days 组合超出日期范围："
+                f"{anchor.isoformat()} 每 {self.reset_every_days} 天"
+            ) from None
 
     @classmethod
     def from_dict(cls, data: Any, context: str = "") -> Resource:
@@ -193,6 +216,22 @@ class Resource:
             except ValueError:
                 raise fail(f"字段 {key} 不是有效日期：{value!r}") from None
 
+        reset_every = data.get("reset_every_days")
+        if reset_every is not None:
+            if isinstance(reset_every, bool) or not isinstance(reset_every, int):
+                raise fail(
+                    f"字段 reset_every_days 必须是正整数，实际是 {type(reset_every).__name__}"
+                )
+            if not 1 <= reset_every <= _MAX_IDLE_AFTER_DAYS:
+                raise fail(
+                    f"字段 reset_every_days 必须在 1–{_MAX_IDLE_AFTER_DAYS} 之间，"
+                    f"实际是 {reset_every}"
+                )
+        reset_anchor = parse_date("reset_anchor_on")
+        if (reset_every is None) != (reset_anchor is None):
+            missing = "reset_anchor_on" if reset_anchor is None else "reset_every_days"
+            raise fail(f"重置周期字段必须成对出现，缺少 {missing}")
+
         resource = cls(
             name=name,
             category=category,
@@ -202,11 +241,15 @@ class Resource:
             idle_deadline=parse_date("idle_deadline"),
             idle_after_days=idle_after,
             last_used_on=parse_date("last_used_on"),
+            reset_every_days=reset_every,
+            reset_anchor_on=reset_anchor,
             url=url,
             notes=notes,
         )
-        try:  # 提前暴露 last_used_on + idle_after_days 的日期溢出
+        try:  # 提前暴露日期组合溢出（闲置删除日 / 下次重置日）
             _ = resource.effective_idle_deadline
+            if resource.reset_anchor_on is not None:
+                _ = resource.next_reset_on(resource.reset_anchor_on)
         except ValueError as exc:
             raise fail(str(exc)) from None
         return resource
@@ -221,6 +264,10 @@ class Resource:
             "idle_deadline": self.idle_deadline.isoformat() if self.idle_deadline else None,
             "idle_after_days": self.idle_after_days,
             "last_used_on": self.last_used_on.isoformat() if self.last_used_on else None,
+            "reset_every_days": self.reset_every_days,
+            "reset_anchor_on": (
+                self.reset_anchor_on.isoformat() if self.reset_anchor_on else None
+            ),
             "url": self.url,
             "notes": self.notes,
         }
@@ -236,6 +283,8 @@ class Assessment:
     days_left: int | None
     raw_score: int | None = None  # 未截断的原始分，用于排序保留区分度
     next_deadline_kind: str | None = None  # "expires" | "idle" | None
+    next_reset_on: date | None = None
+    reset_days_left: int | None = None
 
     def __post_init__(self) -> None:
         if self.raw_score is None:
@@ -537,6 +586,31 @@ def assess(resource: Resource, today: date | None = None) -> Assessment:
             "但未记录上次使用日期"
         )
 
+    next_reset = resource.next_reset_on(today)
+    reset_days_left = (next_reset - today).days if next_reset else None
+    if next_reset is not None and reset_days_left is not None:
+        used = resource.used_percent
+        if used is None:
+            if reset_days_left <= 14:
+                reasons.append(
+                    f"每 {resource.reset_every_days} 天重置，"
+                    f"下次 {next_reset.isoformat()}；未记录用量"
+                )
+        else:
+            waste = 0
+            if reset_days_left <= 3 and used < 50:
+                waste = 45
+            elif reset_days_left <= 7 and used < 50:
+                waste = 30
+            elif reset_days_left <= 14 and used < 30:
+                waste = 18
+            if waste:
+                score += waste
+                reasons.append(
+                    f"{reset_days_left} 天后重置，"
+                    f"还剩 {100 - used:g}% 没用（清零）"
+                )
+
     if not reasons:
         reasons.append("暂无明显风险")
 
@@ -559,6 +633,8 @@ def assess(resource: Resource, today: date | None = None) -> Assessment:
         days_left=days_left,
         raw_score=raw_score,
         next_deadline_kind=next_kind,
+        next_reset_on=next_reset,
+        reset_days_left=reset_days_left,
     )
 
 
@@ -573,3 +649,27 @@ def assess_all(
             item.resource.name.casefold(),
         ),
     )
+
+
+LEVEL_ORDER: tuple[str, ...] = ("ok", "watch", "warning", "critical")
+
+
+def filter_by_level(items: list[Assessment], min_level: str) -> list[Assessment]:
+    """保留等级不低于 min_level 的评估结果，顺序不变。"""
+    if min_level not in LEVEL_ORDER:
+        raise ValueError(f"未知风险等级：{sanitize_inline(min_level)}")
+    threshold = LEVEL_ORDER.index(min_level)
+    return [
+        item
+        for item in items
+        if item.level in LEVEL_ORDER and LEVEL_ORDER.index(item.level) >= threshold
+    ]
+
+
+def level_summary(items: list[Assessment]) -> dict[str, int]:
+    """全量等级统计（过滤前口径），键序固定。"""
+    summary = {"total": len(items), "critical": 0, "warning": 0, "watch": 0, "ok": 0}
+    for item in items:
+        if item.level in summary and item.level != "total":
+            summary[item.level] += 1
+    return summary

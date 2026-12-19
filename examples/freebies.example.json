@@ -34,7 +34,9 @@
       "idle_after_days": null,
       "last_used_on": "2026-12-16",
       "url": "https://example.com/ai",
-      "notes": "积分过期前记得真实使用"
+      "notes": "积分过期前记得真实使用",
+      "reset_every_days": 30,
+      "reset_anchor_on": "2026-12-01"
     }
   ]
 }
