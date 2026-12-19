@@ -513,7 +513,7 @@ class ExitCodeAndTodaySemanticsTests(CliTestBase, unittest.TestCase):
             "importlib.metadata.version", side_effect=PackageNotFoundError
         ):
             reloaded = importlib.reload(freebie_radar)
-            self.assertEqual(reloaded.__version__, "0.2.8")
+            self.assertEqual(reloaded.__version__, "0.3.0")
         importlib.reload(freebie_radar)
 
     def test_newline_in_config_path_error_single_line(self):
@@ -569,6 +569,131 @@ class ExitCodeAndTodaySemanticsTests(CliTestBase, unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertNotIn("\x1b", out)
         self.assertEqual(len(out.strip().splitlines()), 1)
+
+class ScanJsonAndFilterTests(CliTestBase, unittest.TestCase):
+    def write_config(self, resources):
+        Path(self.config).write_text(
+            json.dumps({"resources": resources}), encoding="utf-8"
+        )
+
+    def setUp(self):
+        super().setUp()
+        # 基准日 2026-12-19：Ok 正常、Watch 留意、Crit 已过期紧急
+        self.write_config([
+            {"name": "OkRes"},
+            {"name": "WatchRes", "expires_on": "2027-02-01"},
+            {"name": "CritRes", "expires_on": "2026-12-18"},
+        ])
+
+    def scan(self, *extra):
+        return self.run_cli(
+            ["-c", self.config, "scan", "--today", "2026-12-19", *extra]
+        )
+
+    def test_scan_json_structure_and_exit_2_on_critical(self):
+        code, out, _ = self.scan("--json")
+        self.assertEqual(code, 2)
+        payload = json.loads(out)
+        self.assertEqual(payload["schema_version"], 1)
+        self.assertEqual(payload["generated_on"], "2026-12-19")
+        self.assertEqual(payload["summary"]["total"], 3)
+        self.assertEqual(payload["summary"]["critical"], 1)
+        self.assertEqual(
+            [r["name"] for r in payload["resources"]],
+            ["CritRes", "WatchRes", "OkRes"],
+        )
+
+    def test_scan_json_no_critical_exit_0(self):
+        self.write_config([{"name": "OkRes"}])
+        code, out, _ = self.scan("--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["summary"]["ok"], 1)
+
+    def test_min_level_text_filters(self):
+        code, out, _ = self.scan("--min-level", "warning")
+        self.assertEqual(code, 2)
+        self.assertIn("CritRes", out)
+        self.assertNotIn("WatchRes", out)
+        self.assertNotIn("OkRes", out)
+
+    def test_min_level_empty_result_text_and_json(self):
+        self.write_config([{"name": "OkRes"}, {"name": "WatchRes",
+                            "expires_on": "2027-02-01"}])
+        code, out, _ = self.scan("--min-level", "critical")
+        self.assertEqual(code, 0)
+        self.assertIn("没有达到 critical", out)
+        code, out, _ = self.scan("--json", "--min-level", "critical")
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual(payload["resources"], [])
+        self.assertEqual(payload["summary"]["total"], 2)
+
+    def test_min_level_invalid_value(self):
+        # argparse 参数错误走 SystemExit(1)，与现有命令一致
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                self.assertRaises(SystemExit) as ctx:
+            main(["-c", self.config, "scan", "--min-level", "urgent"])
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("错误", err.getvalue())
+
+    def test_empty_config_json(self):
+        self.write_config([])
+        code, out, _ = self.scan("--json")
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual(payload["resources"], [])
+        self.assertEqual(payload["summary"]["total"], 0)
+
+    def test_broken_config_json_stdout_empty(self):
+        Path(self.config).write_text('{"not json', encoding="utf-8")
+        code, out, err = self.scan("--json")
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("错误", err)
+
+    def test_option_positions_equivalent(self):
+        code1, out1, _ = self.run_cli(
+            ["-c", self.config, "--today", "2026-12-19",
+             "scan", "--json", "--min-level", "watch"])
+        code2, out2, _ = self.run_cli(
+            ["scan", "-c", self.config, "--today", "2026-12-19",
+             "--json", "--min-level", "watch"])
+        self.assertEqual((code1, out1), (code2, out2))
+        self.assertEqual(
+            [r["name"] for r in json.loads(out1)["resources"]],
+            ["CritRes", "WatchRes"],
+        )
+
+
+class AddResetTests(CliTestBase, unittest.TestCase):
+    def test_add_with_reset_fields(self):
+        code, out, _ = self.run_cli([
+            "-c", self.config, "add", "AI Credits", "--used-percent", "20",
+            "--reset-every-days", "30", "--reset-anchor-on", "2026-12-01",
+        ])
+        self.assertEqual(code, 0)
+        (item,) = load_resources(self.config)
+        self.assertEqual(item.reset_every_days, 30)
+        self.assertEqual(item.reset_anchor_on, date(2026, 12, 1))
+
+    def test_list_shows_next_reset(self):
+        Path(self.config).write_text(json.dumps({"resources": [{
+            "name": "AI", "reset_every_days": 30,
+            "reset_anchor_on": "2026-12-01"}]}), encoding="utf-8")
+        code, out, _ = self.run_cli(
+            ["-c", self.config, "list", "--today", "2026-12-19"])
+        self.assertEqual(code, 0)
+        self.assertIn("下次重置 2026-12-31", out)
+
+    def test_add_reset_fields_must_pair(self):
+        code, _, err = self.run_cli([
+            "-c", self.config, "add", "AI", "--reset-every-days", "30",
+        ])
+        self.assertEqual(code, 1)
+        self.assertIn("reset_anchor_on", err)
+
 
 if __name__ == "__main__":
     unittest.main()

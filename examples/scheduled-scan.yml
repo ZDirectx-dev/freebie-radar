@@ -1,0 +1,63 @@
+# Freebie Radar 定时扫描模板（GitHub Actions）
+#
+# 用法：
+# 1. 把本文件复制到你自己仓库的 .github/workflows/freebie-radar.yml
+# 2. 在仓库 Settings → Secrets and variables → Actions 里新建 secret
+#    FREEBIES_JSON，值是你 freebies.json 的完整内容（配置不进仓库）。
+#    如果是私有仓库，也可以跳过 secret，直接把 freebies.json 提交到
+#    仓库根目录，并删掉下面「写入配置」那一步。
+# 3. 每天定时扫描；发现紧急（critical）资源时 scan 退出码为 2，
+#    job 随之失败，GitHub 会给你发失败通知邮件——这就是提醒渠道。
+#    扫描结果（JSON）同时存为 artifact，可在 Actions 页面下载查看。
+#
+# ⚠️ 请在私有仓库中使用本模板：扫描结果会进入 Actions 日志和
+# artifact，含资源名、控制台 URL、备注等配置内容；公开仓库的
+# 日志与 artifact 对外可见，secret 的保护会被输出端绕过。
+#
+# 注意：GitHub 的 schedule 用 UTC，且可能延迟；仓库长期不活跃时
+# 定时任务可能被自动停用，需要到 Actions 页面手动重新启用。
+
+name: Freebie Radar 定时扫描
+
+on:
+  schedule:
+    # UTC 01:00 = 北京时间 09:00，按需修改
+    - cron: "0 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 安装 Freebie Radar
+        # 发布到 PyPI 后可换成：pip install freebie-radar
+        run: pip install git+https://github.com/ZDirectx-dev/freebie-radar.git
+      - name: 写入配置（来自 secret，不回显）
+        env:
+          FREEBIES_JSON: ${{ secrets.FREEBIES_JSON }}
+        run: |
+          if [ -z "$FREEBIES_JSON" ]; then
+            echo "错误：secret FREEBIES_JSON 未配置或为空" >&2
+            exit 1
+          fi
+          printf '%s' "$FREEBIES_JSON" > freebies.json
+      - name: 扫描（有紧急资源时退出码 2，job 失败并触发通知）
+        run: |
+          set +e
+          freebie-radar scan --json --min-level warning > scan.json
+          code=$?
+          cat scan.json
+          exit $code
+      - name: 保存扫描结果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: freebie-radar-scan
+          path: scan.json

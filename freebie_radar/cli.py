@@ -8,15 +8,24 @@ from pathlib import Path
 
 from . import __version__
 from .core import (
+    LEVEL_ORDER,
     Resource,
     assess_all,
     atomic_write_text,
     config_lock,
+    filter_by_level,
+    level_summary,
     load_resources,
     sanitize_inline,
     save_resources,
 )
-from .report import deadline_text, html_report, markdown_report, terminal_report
+from .report import (
+    deadline_text,
+    html_report,
+    json_report,
+    markdown_report,
+    terminal_report,
+)
 
 DEFAULT_CONFIG = "freebies.json"
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -111,6 +120,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     scan = sub.add_parser("scan", help="扫描并按风险排序（有紧急资源时退出码 2）")
     _add_global_options(scan)
+    scan.add_argument(
+        "--json", action="store_true", help="输出机器可读的 JSON（schema_version 1）"
+    )
+    scan.add_argument(
+        "--min-level",
+        choices=LEVEL_ORDER,
+        default="ok",
+        help="只输出不低于该风险等级的资源（默认 ok，即全部）",
+    )
     listing = sub.add_parser("list", help="列出全部资源")
     _add_global_options(listing)
 
@@ -131,6 +149,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="连续 N 天未使用即闲置删除（与上次使用日期联动，touch 后顺延）",
     )
     add.add_argument("--last-used-on", metavar="YYYY-MM-DD", help="上次真实使用日期")
+    add.add_argument(
+        "--reset-every-days", type=int, metavar="N",
+        help="每 N 天重置一次额度（与 --reset-anchor-on 成对）",
+    )
+    add.add_argument(
+        "--reset-anchor-on", metavar="YYYY-MM-DD",
+        help="重置锚点：上次重置日或开通日（与 --reset-every-days 成对）",
+    )
     add.add_argument("--url", default="", help="控制台链接（仅 http/https）")
     add.add_argument("--notes", default="", help="备注（不要写密码/Token/Cookie）")
 
@@ -180,6 +206,8 @@ def _do_add(args: argparse.Namespace, config: str) -> int:
             "idle_deadline": args.idle_deadline,
             "idle_after_days": args.idle_after_days,
             "last_used_on": args.last_used_on,
+            "reset_every_days": args.reset_every_days,
+            "reset_anchor_on": args.reset_anchor_on,
             "url": args.url,
             "notes": args.notes,
         }
@@ -274,7 +302,8 @@ def main(argv: list[str] | None = None) -> int:
             if not resources:
                 print("雷达里还没有资源。先用 add 命令加一个吧。")
             for item in resources:
-                deadline = deadline_text(assess_all([item], today)[0])
+                assessed_item = assess_all([item], today)[0]
+                deadline = deadline_text(assessed_item)
                 parts = [
                     f"- {sanitize_inline(item.name)} [{sanitize_inline(item.category)}]"
                 ]
@@ -282,12 +311,23 @@ def main(argv: list[str] | None = None) -> int:
                     parts.append(sanitize_inline(item.quota))
                 if deadline:
                     parts.append(f"最近期限 {sanitize_inline(deadline)}")
+                if assessed_item.next_reset_on is not None:
+                    parts.append(
+                        f"下次重置 {assessed_item.next_reset_on.isoformat()}"
+                    )
                 print(" · ".join(parts))
             return 0
 
         assessed = assess_all(resources, today)
         if args.command == "scan":
-            print(terminal_report(assessed))
+            shown = filter_by_level(assessed, args.min_level)
+            if args.json:
+                print(json_report(shown, today, level_summary(assessed)), end="")
+            elif shown or not assessed:
+                print(terminal_report(shown))
+            else:
+                print(f"没有达到 {args.min_level} 及以上风险的资源。")
+            # 退出码按全部资源判定，过滤不改变语义
             return 2 if any(item.level == "critical" for item in assessed) else 0
         # report
         content = (

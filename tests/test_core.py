@@ -8,11 +8,14 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from freebie_radar.core import (
+    LEVEL_ORDER,
     Resource,
     assess,
     assess_all,
     atomic_write_text,
+    filter_by_level,
     is_safe_url,
+    level_summary,
     load_resources,
     save_resources,
 )
@@ -940,6 +943,150 @@ class ConfigLockTests(unittest.TestCase):
         self.assertEqual(sanitize_inline(once), once)
         self.assertNotIn("\x1b", once)
         self.assertIn("\ue000", once)
+
+class LevelFilterTests(unittest.TestCase):
+    def _items(self):
+        today = date(2026, 12, 19)
+        resources = [
+            Resource(name="ok-one"),
+            Resource(name="watch-one", expires_on=date(2027, 2, 1)),
+            Resource(name="crit-one", expires_on=date(2026, 12, 18)),
+        ]
+        return assess_all(resources, today)
+
+    def test_level_order(self):
+        self.assertEqual(LEVEL_ORDER, ("ok", "watch", "warning", "critical"))
+
+    def test_filter_keeps_at_or_above(self):
+        names = [i.resource.name for i in filter_by_level(self._items(), "watch")]
+        self.assertEqual(names, ["crit-one", "watch-one"])
+
+    def test_filter_ok_keeps_all(self):
+        self.assertEqual(len(filter_by_level(self._items(), "ok")), 3)
+
+    def test_filter_rejects_unknown_level(self):
+        with self.assertRaises(ValueError):
+            filter_by_level(self._items(), "urgent")
+
+    def test_summary_counts_all(self):
+        self.assertEqual(
+            level_summary(self._items()),
+            {"total": 3, "critical": 1, "warning": 0, "watch": 1, "ok": 1},
+        )
+
+    def test_summary_empty(self):
+        self.assertEqual(
+            level_summary([]),
+            {"total": 0, "critical": 0, "warning": 0, "watch": 0, "ok": 0},
+        )
+
+
+class ResetCycleTests(unittest.TestCase):
+    def res(self, **kw):
+        kw.setdefault("name", "R")
+        return Resource.from_dict(kw)
+
+    def test_next_reset_anchor_today_is_full_cycle(self):
+        r = self.res(reset_every_days=30, reset_anchor_on="2026-12-19")
+        self.assertEqual(r.next_reset_on(date(2026, 12, 19)), date(2027, 1, 18))
+
+    def test_next_reset_anchor_yesterday(self):
+        r = self.res(reset_every_days=30, reset_anchor_on="2026-12-18")
+        self.assertEqual(r.next_reset_on(date(2026, 12, 19)), date(2027, 1, 17))
+
+    def test_next_reset_anchor_future_is_anchor(self):
+        r = self.res(reset_every_days=30, reset_anchor_on="2027-01-01")
+        self.assertEqual(r.next_reset_on(date(2026, 12, 19)), date(2027, 1, 1))
+
+    def test_next_reset_exact_multiple_and_leap(self):
+        r = self.res(reset_every_days=7, reset_anchor_on="2024-02-22")
+        # 2024 闰年：2/22 +7 = 2/29，+14 = 3/7
+        self.assertEqual(r.next_reset_on(date(2024, 2, 29)), date(2024, 3, 7))
+        self.assertEqual(r.next_reset_on(date(2024, 2, 28)), date(2024, 2, 29))
+
+    def test_next_reset_daily(self):
+        r = self.res(reset_every_days=1, reset_anchor_on="2026-12-01")
+        self.assertEqual(r.next_reset_on(date(2026, 12, 19)), date(2026, 12, 20))
+
+    def test_no_reset_config_returns_none(self):
+        self.assertIsNone(self.res().next_reset_on(date(2026, 12, 19)))
+
+    def test_fields_must_be_paired(self):
+        with self.assertRaises(ValueError):
+            self.res(reset_every_days=30)
+        with self.assertRaises(ValueError):
+            self.res(reset_anchor_on="2026-12-01")
+
+    def test_invalid_reset_values(self):
+        for bad in (0, -1, 36501, True, "30", 1.5):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                self.res(reset_every_days=bad, reset_anchor_on="2026-12-01")
+        with self.assertRaises(ValueError):
+            self.res(reset_every_days=30, reset_anchor_on="2026/12/01")
+
+    def test_round_trip(self):
+        r = self.res(reset_every_days=30, reset_anchor_on="2026-12-01")
+        self.assertEqual(Resource.from_dict(r.to_dict()), r)
+        self.assertIsNone(self.res().to_dict()["reset_every_days"])
+
+    def test_overflow_rejected_at_load(self):
+        with self.assertRaises(ValueError):
+            self.res(reset_every_days=36500, reset_anchor_on="9999-12-31")
+
+
+class WasteScoreTests(unittest.TestCase):
+    TODAY = date(2026, 12, 19)
+
+    def assess_reset(self, days_left, used, **kw):
+        # 锚点 = 今天 - (30 - days_left)，周期 30 天
+        anchor = self.TODAY - timedelta(days=30 - days_left)
+        data = {"name": "R", "reset_every_days": 30,
+                "reset_anchor_on": anchor.isoformat(), **kw}
+        if used is not None:
+            data["used_percent"] = used
+        return assess(Resource.from_dict(data), self.TODAY)
+
+    def test_tiers(self):
+        self.assertEqual(self.assess_reset(3, 20).score, 45)
+        self.assertEqual(self.assess_reset(4, 20).score, 30)
+        self.assertEqual(self.assess_reset(7, 20).score, 30)
+        self.assertEqual(self.assess_reset(8, 20).score, 18)
+        self.assertEqual(self.assess_reset(14, 20).score, 18)
+        self.assertEqual(self.assess_reset(15, 20).score, 0)
+
+    def test_usage_thresholds(self):
+        self.assertEqual(self.assess_reset(3, 50).score, 0)
+        self.assertEqual(self.assess_reset(3, 49).score, 45)
+        self.assertEqual(self.assess_reset(10, 30).score, 0)
+        self.assertEqual(self.assess_reset(10, 29).score, 18)
+        self.assertEqual(self.assess_reset(10, 40).score, 0)
+
+    def test_reason_text(self):
+        item = self.assess_reset(3, 30)
+        self.assertTrue(any("3 天后重置" in r and "70%" in r
+                            for r in item.reasons))
+
+    def test_unknown_usage_hint_no_score(self):
+        item = self.assess_reset(5, None)
+        self.assertEqual(item.score, 0)
+        self.assertTrue(any("未记录用量" in r for r in item.reasons))
+        far = self.assess_reset(20, None)
+        self.assertFalse(any("未记录用量" in r for r in far.reasons))
+
+    def test_assessment_fields(self):
+        item = self.assess_reset(5, 20)
+        self.assertEqual(item.next_reset_on, date(2026, 12, 24))
+        self.assertEqual(item.reset_days_left, 5)
+        plain = assess(Resource(name="P"), self.TODAY)
+        self.assertIsNone(plain.next_reset_on)
+        self.assertIsNone(plain.reset_days_left)
+
+    def test_waste_stacks_and_caps(self):
+        item = self.assess_reset(2, 10, expires_on="2026-12-18")
+        self.assertEqual(item.score, 100)
+        self.assertEqual(item.raw_score, 145)
+        self.assertEqual(item.level, "critical")
+
 
 if __name__ == "__main__":
     unittest.main()
