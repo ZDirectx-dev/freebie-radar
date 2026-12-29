@@ -143,6 +143,38 @@ def fetch_releases(since):
     releases.sort(key=lambda r: r["updated"], reverse=True)
     return repos, releases
 
+def translate_zh(text):
+    """Best-effort en->zh-CN via public Google Translate endpoints."""
+    if not text:
+        return ""
+    text = text[:1500]
+    try:
+        q = urllib.parse.urlencode(
+            {"client": "dict-chrome-ex", "sl": "en", "tl": "zh-CN", "q": text}
+        )
+        data = json.loads(fetch(f"https://clients5.google.com/translate_a/t?{q}", 15))
+        if isinstance(data, list) and data and isinstance(data[0], str):
+            return data[0].strip()
+    except Exception:
+        pass
+    try:
+        q = urllib.parse.urlencode(
+            {"client": "gtx", "sl": "en", "tl": "zh-CN", "dt": "t", "q": text}
+        )
+        data = json.loads(fetch(f"https://translate.google.com/translate_a/single?{q}", 15))
+        return "".join(seg[0] for seg in data[0] if seg and seg[0]).strip()
+    except Exception:
+        return ""
+
+
+def translate_papers(papers):
+    def one(paper):
+        paper["title_zh"] = translate_zh(paper["title"])
+        paper["abstract_zh"] = translate_zh(paper["abstract"])
+        return paper
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        return list(ex.map(one, papers))
+
 
 def refresh():
     while True:
@@ -157,7 +189,7 @@ def refresh():
         errors = []
         papers, repos, releases = [], [], []
         try:
-            papers = fetch_papers(since)
+            papers = translate_papers(fetch_papers(since))
         except Exception as exc:  # keep serving the other half
             errors.append(f"arxiv: {exc}")
         try:
@@ -199,33 +231,71 @@ def scheduler():
 
 def render_html(d):
     if not d:
-        return "<h1>每日速递</h1><p>正在生成，稍后刷新。</p>"
+        return ("<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                "<title>每日速递</title></head><body style=\"font-family:system-ui;"
+                "padding:2rem 1rem\"><h1>每日速递</h1><p>正在生成，稍后刷新。</p>"
+                "</body></html>")
     esc = html.escape
-    papers = "".join(
-        f'<li><a href="{esc(p["url"])}">{esc(p["title"])}</a>'
-        f'<div class="meta">{esc(", ".join(p["categories"]))} · '
-        f'{esc(", ".join(p["authors"]))}</div>'
-        f'<p>{esc(p["abstract"])}</p></li>'
-        for p in d["papers"]
-    ) or "<li>窗口内没有新论文。</li>"
-    releases = "".join(
-        f'<li><a href="{esc(r["url"])}">{esc(r["repo"])} — {esc(r["title"])}</a>'
-        f'<div class="meta">{esc(r["updated"])}</div>'
-        f'<p>{esc(r["notes"])}</p></li>'
-        for r in d["releases"]
-    ) or "<li>窗口内 star 仓库没有新 release。</li>"
+
+    def paper_card(p):
+        title_zh = p.get("title_zh") or p["title"]
+        abstract_zh = p.get("abstract_zh") or p["abstract"]
+        return f"""<article class="card">
+<a class="title" href="{esc(p["url"])}">{esc(title_zh)}</a>
+<div class="en">{esc(p["title"])}</div>
+<div class="meta">{esc(" · ".join(p["categories"]))}</div>
+<p>{esc(abstract_zh)}</p>
+<details><summary>英文摘要</summary><p class="en">{esc(p["abstract"])}</p></details>
+</article>"""
+
+    def release_card(r):
+        return f"""<article class="card">
+<a class="title" href="{esc(r["url"])}">{esc(r["repo"])}</a>
+<div class="ver">{esc(r["title"])}</div>
+<div class="meta">{esc(r["updated"][:16].replace("T", " "))}</div>
+<p>{esc(r["notes"])}</p>
+</article>"""
+
+    papers = "".join(paper_card(p) for p in d["papers"]) or \
+        '<article class="card">窗口内没有新论文。</article>'
+    releases = "".join(release_card(r) for r in d["releases"]) or \
+        '<article class="card">窗口内 star 仓库没有新 release。</article>'
     return f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>每日速递</title><style>
-body{{font-family:system-ui,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;line-height:1.6}}
-.meta{{color:#888;font-size:.85em}} li{{margin-bottom:1.2rem}}
+*{{box-sizing:border-box}}
+:root{{--bg:#f6f7f9;--card:#fff;--text:#1a1a1a;--muted:#8a8f98;--accent:#2563eb;--border:#e6e8ec}}
+@media (prefers-color-scheme:dark){{:root{{--bg:#111318;--card:#1b1e24;--text:#eceef1;--muted:#9aa1ab;--accent:#6ea8fe;--border:#2a2e36}}}}
+body{{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;font-size:16px;line-height:1.65;-webkit-text-size-adjust:100%}}
+header{{position:sticky;top:0;background:var(--bg);padding:.9rem 1rem .5rem;border-bottom:1px solid var(--border);z-index:10}}
+h1{{font-size:1.35rem;margin:0}}
+.sub{{color:var(--muted);font-size:.82rem;margin-top:.2rem}}
+nav{{display:flex;gap:.5rem;margin-top:.6rem}}
+nav a{{flex:1;text-align:center;padding:.55rem 0;border:1px solid var(--border);border-radius:999px;background:var(--card);color:var(--text);text-decoration:none;font-size:.92rem}}
+main{{max-width:760px;margin:0 auto;padding:.8rem .8rem 3rem}}
+h2{{font-size:1.1rem;margin:1.4rem .2rem .7rem}}
+.card{{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:1rem;margin-bottom:.8rem;overflow-wrap:anywhere}}
+.title{{display:block;font-size:1.05rem;font-weight:650;color:var(--text);text-decoration:none;line-height:1.45}}
+.title:active{{color:var(--accent)}}
+.en{{color:var(--muted);font-size:.86rem;margin-top:.25rem;line-height:1.5}}
+.ver{{color:var(--accent);font-weight:600;margin-top:.2rem}}
+.meta{{color:var(--muted);font-size:.8rem;margin-top:.35rem}}
+.card p{{margin:.6rem 0 0;font-size:.95rem}}
+details{{margin-top:.6rem}}
+summary{{color:var(--accent);font-size:.88rem;padding:.3rem 0;cursor:pointer}}
+footer{{text-align:center;color:var(--muted);font-size:.82rem;padding:1rem}}
+footer a{{color:var(--accent)}}
 </style></head><body>
-<h1>每日速递</h1>
-<p class="meta">生成于 {esc(d["generated_at"])} · 窗口 {d["window_hours"]} 小时 ·
-star 仓库 {d["starred_count"]} 个 · <a href="/digest.json">JSON</a> ·
-<a href="/refresh">立即刷新</a></p>
-<h2>新论文（{len(d["papers"])}）</h2><ul>{papers}</ul>
-<h2>Star 仓库新 Release（{len(d["releases"])}）</h2><ul>{releases}</ul>
+<header><h1>每日速递</h1>
+<div class="sub">{esc(d["generated_at"][:16].replace("T", " "))} 生成 · 窗口 {d["window_hours"]} 小时 · star {d["starred_count"]} 个仓库</div>
+<nav><a href="#papers">新论文 {len(d["papers"])}</a><a href="#releases">新 Release {len(d["releases"])}</a><a href="/refresh">刷新</a></nav>
+</header>
+<main>
+<h2 id="papers">新论文</h2>{papers}
+<h2 id="releases">Star 仓库新 Release</h2>{releases}
+</main>
+<footer><a href="/digest.json">JSON 数据</a></footer>
 </body></html>"""
 
 
